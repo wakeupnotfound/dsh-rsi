@@ -1,6 +1,9 @@
 node_modules/
 .DS_Store
-.rsi/
+.rsi/*
+!.rsi/memory/
+!.rsi/probes/
+!.rsi/trusted_pubkeys.json
 *.tmp
 dist/
 coverage/

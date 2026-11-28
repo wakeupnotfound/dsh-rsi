@@ -44,7 +44,7 @@ test('RSI Skill definitions and reference files integrity', () => {
   // Check _meta.json
   const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
   assert.equal(meta.slug, 'rsi');
-  assert.equal(meta.version, '0.4.0');
+  assert.equal(meta.version, '0.5.0');
 });
 
 test('Standalone Single-Skill CLI E2E: context -> explore -> verify -> distill -> practice', async (t) => {

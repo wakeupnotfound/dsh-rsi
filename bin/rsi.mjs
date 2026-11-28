@@ -25,7 +25,19 @@ import {
   gcReceipts,
   loadRegressionProbes,
   sanitizeGuidanceMarkers,
-  renderCliGuidance
+  renderCliGuidance,
+  detectTechStack,
+  discoverAdaptiveFacets,
+  generateTeamKeyPair,
+  loadTeamIdentity,
+  ensureTeamIdentity,
+  saveTeamIdentity,
+  loadTrustedPubkeys,
+  addTrustedPubkey,
+  pinPubkey,
+  computeKeyFingerprint,
+  DEFAULT_TEAM_IDENTITY_FILE,
+  DEFAULT_PINNED_PUBKEYS_FILE
 } from '../lib/core/index.js';
 
 function parseArgs(args) {
@@ -93,6 +105,11 @@ async function main() {
         activeReceipts = rFiles.filter(f => f.endsWith('.json')).length;
       } catch {}
       const probes = await loadRegressionProbes(process.cwd());
+      const stacks = detectTechStack(process.cwd());
+      const stackSummary = stacks.length ? stacks.map(s => s.name).join(', ') : 'Generic (no recognized manifest)';
+      const teamPubkeys = loadTrustedPubkeys(process.cwd());
+      const teamIdent = keyring.getTeamIdentity({ create: false });
+      const teamStatus = teamIdent ? `${teamIdent.keyId} (active)` : '(none configured)';
 
       console.log('=== RSIAgent DSH Memory Bank Status ===');
       console.log(`Global Memory Dir:    ${bank.globalDir}`);
@@ -101,6 +118,9 @@ async function main() {
       console.log(`Tree SHA-256 Digest:  ${treeSha}`);
       console.log(`Cached Receipts:      ${activeReceipts}`);
       console.log(`Regression Probes:    ${probes.length}`);
+      console.log(`Detected Tech Stacks: ${stackSummary}`);
+      console.log(`Team Identity:        ${teamStatus}`);
+      console.log(`Trusted Team Pubkeys: ${teamPubkeys.length}`);
       break;
     }
 
@@ -108,7 +128,12 @@ async function main() {
       const all = await bank.listAll();
       console.log(`\n=== Durable Memory Entries (${all.length}) ===`);
       for (const entry of all) {
-        const trustBadge = entry.trusted ? 'trusted' : '⚠️ UNTRUSTED (unsigned)';
+        let trustBadge;
+        if (entry.trusted) {
+          trustBadge = entry.team_signer ? `trusted (team: ${entry.team_signer})` : 'trusted';
+        } else {
+          trustBadge = '⚠️ UNTRUSTED (unsigned)';
+        }
         console.log(sanitizeGuidanceMarkers(`- [${entry.id}] (${entry.category || 'general'}) ${entry.title}`));
         if (entry.tags?.length) console.log(sanitizeGuidanceMarkers(`  Tags: ${entry.tags.join(', ')}`));
         console.log(`  Scope: ${entry.scope} | Trust: ${trustBadge} | Confidence: ${entry.confidence || 'VERIFIED'} | Status: ${entry.status || 'ACTIVE'} | Size: ${entry.size}B | Path: ${entry.filePath}`);
@@ -119,15 +144,122 @@ async function main() {
     case 'trust': {
       const id = positional[0] || flags.id;
       if (!id) {
-        console.error('Usage: rsi trust <entry-id>');
+        console.error('Usage: rsi trust <entry-id> [--team]');
         process.exit(1);
       }
-      const res = await bank.trust(id);
+      const withTeam = Boolean(flags.team || flags.t);
+      const res = await bank.trust(id, { team: withTeam });
       if (!res) {
         console.error(`Entry "${id}" not found.`);
         process.exit(1);
       }
-      console.log(`✅ Trusted and signed entry [${id}] at ${res.path}`);
+      const teamMsg = withTeam ? ' (with Ed25519 team attestation)' : '';
+      console.log(`✅ Trusted and signed entry [${id}] at ${res.path}${teamMsg}`);
+      break;
+    }
+
+    case 'team-keygen':
+    case 'keygen': {
+      const id = flags.id || positional[0] || undefined;
+      const identFile = DEFAULT_TEAM_IDENTITY_FILE;
+
+      if (loadTeamIdentity(identFile) && !flags.force) {
+        console.error(`Error: Team identity already exists at ${identFile}. Run with --force to overwrite.`);
+        process.exit(1);
+      }
+
+      const keypair = generateTeamKeyPair(id);
+      saveTeamIdentity(keypair, identFile, { force: Boolean(flags.force) });
+      pinPubkey(keypair.publicKey, { id: keypair.keyId, note: `Local identity on ${os.hostname()}` });
+
+      const addToWorkspace = Boolean(flags['add-to-workspace'] || flags.addToWorkspace);
+      if (addToWorkspace) {
+        if (fs.existsSync(path.join(process.cwd(), '.rsi'))) {
+          addTrustedPubkey(process.cwd(), {
+            id: keypair.keyId,
+            publicKey: keypair.publicKey,
+            autoPin: true,
+            note: `Local identity on ${os.hostname()}`
+          });
+          console.log(`✅ Added public key [${keypair.keyId}] to workspace .rsi/trusted_pubkeys.json`);
+        } else {
+          console.log(`⚠️ Workspace .rsi directory not found in ${process.cwd()}, skipped adding to workspace.`);
+        }
+      }
+
+      console.log(`✅ Generated team Ed25519 keypair [${keypair.keyId}]`);
+      console.log(`Identity File: ${identFile}`);
+      console.log('\nPublic Key:\n' + keypair.publicKey);
+      if (!addToWorkspace) {
+        console.log('To share with teammates, add this public key to the workspace keyring using:');
+        console.log(`  rsi trust-key "<public-key-pem>" --id ${keypair.keyId}`);
+        console.log('or run keygen with --add-to-workspace.');
+      } else {
+        console.log('Public key added to .rsi/trusted_pubkeys.json. Share with teammates via Git.');
+      }
+      break;
+    }
+
+    case 'team-pubkey':
+    case 'pubkey': {
+      const ident = keyring.getTeamIdentity({ create: false });
+      if (!ident || !ident.publicKey) {
+        console.error('No team identity found on this machine. Run "rsi team-keygen" first.');
+        process.exit(1);
+      }
+      console.log(`Team Identity: [${ident.keyId}]`);
+      console.log('\nPublic Key:\n' + ident.publicKey);
+      break;
+    }
+
+    case 'trust-key':
+    case 'pin-key':
+    case 'add-key': {
+      let keyInput = positional[0] || flags.key;
+      const keyId = flags.id || flags.name || undefined;
+      const note = flags.note || '';
+
+      if (!keyInput) {
+        console.error('Usage: rsi trust-key <key-id|fingerprint|pem-or-path> [--id <name>] [--note <text>]');
+        process.exit(1);
+      }
+
+      // Check if keyInput refers to an existing key in workspace .rsi/trusted_pubkeys.json
+      const existingKeys = loadTrustedPubkeys(process.cwd());
+      const matched = existingKeys.find(k => k.id === keyInput || k.fingerprint === keyInput || k.fingerprint.slice(7) === keyInput);
+
+      let rec;
+      if (matched) {
+        pinPubkey(matched.publicKey, { id: matched.id, note: note || matched.note || 'Pinned via trust-key' });
+        rec = { ...matched, pinned: true };
+        console.log(`✅ Pinned trusted team key [${rec.id}] (${rec.fingerprint}) locally in user keyring.`);
+      } else {
+        if (fs.existsSync(keyInput)) {
+          keyInput = fs.readFileSync(keyInput, 'utf-8');
+        }
+        rec = addTrustedPubkey(process.cwd(), {
+          id: keyId,
+          publicKey: keyInput,
+          note,
+          autoPin: true
+        });
+        console.log(`✅ Added and pinned trusted team public key [${rec.id}] (${rec.fingerprint}) in .rsi/trusted_pubkeys.json`);
+      }
+      break;
+    }
+
+    case 'list-keys': {
+      const keys = loadTrustedPubkeys(process.cwd());
+      console.log(`\n=== Trusted Team Public Keys in Workspace (${keys.length}) ===`);
+      if (keys.length === 0) {
+        console.log('No trusted team keys found in .rsi/trusted_pubkeys.json.');
+      } else {
+        for (const k of keys) {
+          const pinStatus = k.pinned ? ' [PINNED]' : ' [UNPINNED - PENDING APPROVAL]';
+          console.log(`- [${k.id}] ${k.fingerprint}${pinStatus}${k.note ? ' (' + k.note + ')' : ''}`);
+          if (k.addedAt) console.log(`  Added: ${k.addedAt}`);
+        }
+      }
       break;
     }
 
@@ -387,6 +519,17 @@ async function main() {
       const objective = flags.goal || positional.join(' ') || undefined;
       const known = (await bank.listAll()).map(e => e.title);
       const request = new ExplorationPlanner().buildWorkflow({ repoPath: process.cwd(), objective, knownLessons: known });
+      if (flags.summary || flags.s) {
+        console.log('=== RSIAgent Phase 1 Adaptive Exploration Plan ===\n');
+        console.log(`Objective:           ${request.args.objective}`);
+        console.log(`Detected Tech Stacks: ${request.args.detectedTechStacks?.map(s => s.name).join(', ') || 'None'}`);
+        console.log(`Recommended Probes:   ${request.args.recommendedProbes?.join('; ') || 'None'}`);
+        console.log(`Facets (${request.args.facets.length}):`);
+        for (const f of request.args.facets) {
+          console.log(`  - [${f.id}] ${f.title}: ${f.focus}`);
+        }
+        break;
+      }
       console.log(JSON.stringify(request, null, 2));
       break;
     }
@@ -457,12 +600,16 @@ async function main() {
 
     default: {
       console.log(`
-RSIAgent (DSH) — Recursive Self-Improvement CLI Tool (v0.4.0)
+RSIAgent (DSH) — Recursive Self-Improvement CLI Tool (v0.5.0)
 
 Usage:
-  rsi status [--gc] [--migrate]          Show bank status, run receipt GC or schema migration
+  rsi status [--gc] [--migrate]          Show bank status, tech stacks, team identity, and GC
   rsi list                               List all active memory entries
-  rsi trust <id>                         Sign and trust an unsigned workspace memory entry
+  rsi trust <id> [--team]                Sign and trust memory entry (with local HMAC or team key)
+  rsi team-keygen [--id <name>]          Generate Ed25519 team identity
+  rsi team-pubkey                        Display current machine's team public key
+  rsi trust-key <key|file> [--id <name>] Add trusted team public key to workspace
+  rsi list-keys                          List all trusted team keys in workspace
   rsi context --task "<objective>"       Display Epistemic Core and dynamic Top-K memory recall
   rsi query "<text>" [--tags a,b]        Search memory bank using BM25F ranking
   rsi verify --target "<file>" --probe "<cmd>" [--memory-ids "<ids>"] [--sandbox host|docker]
@@ -470,7 +617,7 @@ Usage:
   rsi distill --target "<file>" --title "<title>" --rule "<rule>" --evidence "<ev>"
                                          Distill causal lesson and synthesize regression probe
   rsi regression [--sandbox host|docker] Replay all synthesized regression probes in .rsi/probes/
-  rsi explore [--goal "<objective>"]     Emit Phase 1 broad-exploration workflow request
+  rsi explore [--goal "<objective>"]     Emit Phase 1 adaptive exploration workflow request
   rsi practice [--target "<file>" --failure "<err>" --probe "<cmd>"]
                                          Emit Phase 2 deliberate practice workflow
   rsi skill [--print]                    Install or print the built-in RSI skill

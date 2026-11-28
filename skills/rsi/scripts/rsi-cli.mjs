@@ -2,7 +2,7 @@
 
 // bin/rsi.mjs
 import fs5 from "node:fs";
-import path6 from "node:path";
+import path7 from "node:path";
 import os3 from "node:os";
 import crypto3 from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -108,18 +108,256 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 var DEFAULT_KEY_FILE = path.join(os.homedir(), ".dsh", "storages", "rsi", ".integrity-key");
+var DEFAULT_TEAM_IDENTITY_FILE = path.join(os.homedir(), ".dsh", "storages", "rsi", "team_identity.json");
+var DEFAULT_PINNED_PUBKEYS_FILE = path.join(os.homedir(), ".dsh", "storages", "rsi", "pinned_pubkeys.json");
+var TRUSTED_PUBKEYS_FILE = path.join(".rsi", "trusted_pubkeys.json");
 var keyrings = /* @__PURE__ */ new Map();
+function computeKeyFingerprint(publicKeyPem) {
+  if (!publicKeyPem || typeof publicKeyPem !== "string") return "";
+  const clean = publicKeyPem.replace(/-----[^\n]+-----/g, "").replace(/\s+/g, "");
+  const hash = crypto.createHash("sha256").update(clean).digest("hex");
+  return `SHA256:${hash.slice(0, 16)}`;
+}
+function loadPinnedPubkeys(pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE) {
+  try {
+    const raw = fs.readFileSync(pinnedFile, "utf-8");
+    const data = JSON.parse(raw);
+    if (Array.isArray(data)) return data;
+  } catch {
+  }
+  return [];
+}
+function savePinnedPubkeys(pinnedList, pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE) {
+  fs.mkdirSync(path.dirname(pinnedFile), { recursive: true });
+  fs.writeFileSync(pinnedFile, JSON.stringify(pinnedList, null, 2) + "\n", { mode: 384 });
+  return pinnedList;
+}
+function pinPubkey(publicKey, { id = "pinned-key", pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE, note = "" } = {}) {
+  const fp = computeKeyFingerprint(publicKey);
+  if (!fp) throw new Error("Cannot pin empty or invalid public key");
+  const list = loadPinnedPubkeys(pinnedFile);
+  const existingIdx = list.findIndex((k) => k.fingerprint === fp);
+  const record = {
+    fingerprint: fp,
+    id,
+    pinnedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    ...note ? { note } : {}
+  };
+  if (existingIdx !== -1) {
+    list[existingIdx] = { ...list[existingIdx], ...record };
+  } else {
+    list.push(record);
+  }
+  savePinnedPubkeys(list, pinnedFile);
+  return record;
+}
+function isPubkeyPinned(publicKey, pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE) {
+  const fp = computeKeyFingerprint(publicKey);
+  if (!fp) return false;
+  const list = loadPinnedPubkeys(pinnedFile);
+  return list.some((k) => k.fingerprint === fp);
+}
+function generateTeamKeyPair(keyId) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" }
+  });
+  const id = keyId || `team_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  return {
+    keyId: id,
+    publicKey,
+    privateKey,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function loadTeamIdentity(filePath = DEFAULT_TEAM_IDENTITY_FILE) {
+  try {
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const data = JSON.parse(raw);
+    if (data && data.privateKey && data.publicKey) {
+      return {
+        keyId: String(data.keyId || "team-member"),
+        publicKey: String(data.publicKey),
+        privateKey: String(data.privateKey),
+        createdAt: data.createdAt || null
+      };
+    }
+  } catch {
+  }
+  return null;
+}
+function saveTeamIdentity(identity, filePath = DEFAULT_TEAM_IDENTITY_FILE, { force = false } = {}) {
+  if (!identity || !identity.privateKey || !identity.publicKey) {
+    throw new Error("saveTeamIdentity requires identity with publicKey and privateKey");
+  }
+  if (!force && fs.existsSync(filePath)) {
+    throw new Error(`Team identity already exists at ${filePath}. Pass force: true or --force to overwrite.`);
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(identity, null, 2) + "\n", { mode: 384 });
+  return identity;
+}
+function ensureTeamIdentity(filePath = DEFAULT_TEAM_IDENTITY_FILE, keyId, options = {}) {
+  const existing = loadTeamIdentity(filePath);
+  if (existing && !options.force) return existing;
+  const fresh = generateTeamKeyPair(keyId);
+  try {
+    saveTeamIdentity(fresh, filePath, { force: options.force });
+    pinPubkey(fresh.publicKey, { id: fresh.keyId, note: "Local identity auto-pinned" });
+  } catch {
+  }
+  return fresh;
+}
+function loadTrustedPubkeys(workspaceRoot, { pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE } = {}) {
+  if (!workspaceRoot) return [];
+  const p = path.join(workspaceRoot, TRUSTED_PUBKEYS_FILE);
+  let rawKeys = [];
+  try {
+    const text = fs.readFileSync(p, "utf-8");
+    const data = JSON.parse(text);
+    if (Array.isArray(data)) {
+      rawKeys = data.map((item) => {
+        if (typeof item === "string") return { id: "anonymous", publicKey: item };
+        return {
+          id: String(item.id || item.keyId || "anonymous"),
+          publicKey: String(item.publicKey || item.pubkey || ""),
+          addedAt: item.addedAt || null,
+          note: item.note || ""
+        };
+      });
+    } else if (data && typeof data === "object") {
+      if (Array.isArray(data.keys)) {
+        rawKeys = data.keys.map((item) => ({
+          id: String(item.id || item.keyId || "anonymous"),
+          publicKey: String(item.publicKey || item.pubkey || ""),
+          addedAt: item.addedAt || null,
+          note: item.note || ""
+        }));
+      } else {
+        for (const [k, v] of Object.entries(data)) {
+          if (typeof v === "string") rawKeys.push({ id: k, publicKey: v });
+          else if (v && typeof v.publicKey === "string") rawKeys.push({ id: k, ...v });
+        }
+      }
+    }
+  } catch {
+  }
+  const pinnedList = loadPinnedPubkeys(pinnedFile);
+  const pinnedFps = new Set(pinnedList.map((k) => k.fingerprint));
+  return rawKeys.filter((k) => k.publicKey && k.publicKey.trim().length > 0).map((k) => {
+    const fp = computeKeyFingerprint(k.publicKey);
+    return {
+      ...k,
+      publicKey: k.publicKey.trim(),
+      fingerprint: fp,
+      pinned: pinnedFps.has(fp)
+    };
+  });
+}
+function saveTrustedPubkeys(workspaceRoot, pubkeysList) {
+  if (!workspaceRoot) throw new Error("saveTrustedPubkeys requires workspaceRoot");
+  const p = path.join(workspaceRoot, TRUSTED_PUBKEYS_FILE);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const cleanList = (pubkeysList || []).map(({ id, publicKey, addedAt, note }) => ({
+    id,
+    publicKey,
+    ...addedAt ? { addedAt } : {},
+    ...note ? { note } : {}
+  }));
+  fs.writeFileSync(p, JSON.stringify(cleanList, null, 2) + "\n", "utf-8");
+  return cleanList;
+}
+function addTrustedPubkey(workspaceRoot, { id, publicKey, note = "", autoPin = false, pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE }) {
+  if (!workspaceRoot) throw new Error("addTrustedPubkey requires workspaceRoot");
+  if (!publicKey || typeof publicKey !== "string") throw new Error("addTrustedPubkey requires publicKey string");
+  const cleanKey = publicKey.trim();
+  const list = loadTrustedPubkeys(workspaceRoot, { pinnedFile });
+  const keyId = id || `key_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const fp = computeKeyFingerprint(cleanKey);
+  const existingIdx = list.findIndex((k) => k.id === keyId || k.publicKey === cleanKey);
+  const record = {
+    id: keyId,
+    publicKey: cleanKey,
+    addedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    ...note ? { note } : {}
+  };
+  if (existingIdx !== -1) {
+    list[existingIdx] = { ...list[existingIdx], ...record };
+  } else {
+    list.push(record);
+  }
+  saveTrustedPubkeys(workspaceRoot, list);
+  if (autoPin) {
+    pinPubkey(cleanKey, { id: keyId, pinnedFile, note });
+  }
+  return { ...record, fingerprint: fp, pinned: autoPin || isPubkeyPinned(cleanKey, pinnedFile) };
+}
+function signWithEd25519(payload, privateKeyPem) {
+  if (!payload || !privateKeyPem) return null;
+  const sig = crypto.sign(null, Buffer.from(String(payload), "utf8"), privateKeyPem);
+  return sig.toString("base64url");
+}
+function verifyWithEd25519(payload, signature, publicKeyPem) {
+  if (!payload || !signature || !publicKeyPem) return false;
+  try {
+    const sigBuf = Buffer.from(String(signature), "base64url");
+    return crypto.verify(null, Buffer.from(String(payload), "utf8"), publicKeyPem, sigBuf);
+  } catch {
+    return false;
+  }
+}
+function verifyTeamAttestation(payload, signature, trustedKeys = [], { requirePinned = true, pinnedFile = DEFAULT_PINNED_PUBKEYS_FILE } = {}) {
+  if (!payload || !signature || !Array.isArray(trustedKeys) || trustedKeys.length === 0) {
+    return null;
+  }
+  for (const k of trustedKeys) {
+    const pubPem = typeof k === "string" ? k : k.publicKey || k.pubkey;
+    if (!pubPem) continue;
+    const isPinned = isPubkeyPinned(pubPem, pinnedFile);
+    if (requirePinned && !isPinned) {
+      continue;
+    }
+    if (verifyWithEd25519(payload, signature, pubPem)) {
+      const fp = computeKeyFingerprint(pubPem);
+      const signer = typeof k === "object" && k.id ? k.id : "team-member";
+      return { valid: true, signer, fingerprint: fp, pinned: isPinned };
+    }
+  }
+  return null;
+}
 var Keyring = class _Keyring {
-  constructor(keyFile = DEFAULT_KEY_FILE) {
+  constructor(keyFile = DEFAULT_KEY_FILE, { teamIdentityFile = DEFAULT_TEAM_IDENTITY_FILE, teamIdentity = null } = {}) {
     this.keyFile = keyFile;
     this.key = null;
     this.ephemeral = false;
+    this.teamIdentityFile = teamIdentityFile;
+    this.teamIdentity = teamIdentity || null;
   }
   /** Shared keyring per key file, so memory banks and receipts agree within a process. */
-  static for(keyFile = DEFAULT_KEY_FILE) {
+  static for(keyFile = DEFAULT_KEY_FILE, options = {}) {
     const resolved = path.resolve(keyFile);
-    if (!keyrings.has(resolved)) keyrings.set(resolved, new _Keyring(resolved));
+    if (!keyrings.has(resolved)) keyrings.set(resolved, new _Keyring(resolved, options));
     return keyrings.get(resolved);
+  }
+  getTeamIdentity({ create = false, keyId, force = false } = {}) {
+    if (this.teamIdentity && !force) return this.teamIdentity;
+    if (this.teamIdentityFile) {
+      this.teamIdentity = loadTeamIdentity(this.teamIdentityFile);
+      if (this.teamIdentity && !force) return this.teamIdentity;
+      if (create) {
+        this.teamIdentity = ensureTeamIdentity(this.teamIdentityFile, keyId, { force });
+        return this.teamIdentity;
+      }
+    }
+    return null;
+  }
+  signTeam(payload, { create = false, keyId } = {}) {
+    const ident = this.getTeamIdentity({ create, keyId });
+    if (!ident || !ident.privateKey) return null;
+    return {
+      signature: signWithEd25519(payload, ident.privateKey),
+      signer: ident.keyId || "team"
+    };
   }
   /**
    * Load the key. With `create: false` (read paths) a missing key returns null
@@ -320,10 +558,64 @@ function tokenizeTerms(text, { minLength = 2, includeUnigrams = true } = {}) {
   }
   return list;
 }
+var SIGNIFICANT_SHORT_WORDS = /* @__PURE__ */ new Set(["not", "no", "non", "nor", "off", "bad", "win", "mac", "arm"]);
+var NEGATION_WORDS = /* @__PURE__ */ new Set([
+  "not",
+  "no",
+  "never",
+  "neither",
+  "nor",
+  "none",
+  "without",
+  "avoid",
+  "prevent",
+  "prohibit",
+  "forbidden",
+  "dont",
+  "cannot",
+  "cant",
+  "shouldnt",
+  "wont",
+  "unsupported",
+  "disable",
+  "disabled"
+]);
+var NEGATION_CJK = ["\u4E0D\u8981", "\u4E0D\u80FD", "\u4E0D\u53EF", "\u4E25\u7981", "\u7981\u6B62", "\u5207\u52FF", "\u907F\u514D", "\u7981\u7528", "\u4E0D\u5F97", "\u52FF", "\u4E0D", "\u65E0", "\u975E", "\u672A"];
+function extractNegationTokens(text) {
+  const lower = String(text || "").toLowerCase().replace(/['’]/g, "");
+  const negTokens = /* @__PURE__ */ new Set();
+  const words = lower.replace(/[^a-z0-9_\s]/g, " ").split(/\s+/);
+  for (const w of words) {
+    if (NEGATION_WORDS.has(w)) {
+      negTokens.add(w);
+    }
+  }
+  for (const cjk of NEGATION_CJK) {
+    if (lower.includes(cjk)) {
+      negTokens.add(cjk);
+    }
+  }
+  return negTokens;
+}
+function hasPolarityConflict(ruleA, ruleB) {
+  const negsA = extractNegationTokens(ruleA);
+  const negsB = extractNegationTokens(ruleB);
+  const hasNegA = negsA.size > 0;
+  const hasNegB = negsB.size > 0;
+  if (hasNegA !== hasNegB) return true;
+  if (hasNegA && hasNegB) {
+    let overlap = 0;
+    for (const t of negsA) {
+      if (negsB.has(t)) overlap++;
+    }
+    if (overlap === 0) return true;
+  }
+  return false;
+}
 function tokenize(text) {
   const lower = String(text || "").toLowerCase();
   const tokens = new Set(
-    lower.replace(/[^a-z0-9_\s]/g, " ").split(/\s+/).filter((w) => w.length > 3)
+    lower.replace(/[^a-z0-9_\s]/g, " ").split(/\s+/).filter((w) => w.length > 3 || SIGNIFICANT_SHORT_WORDS.has(w))
   );
   const cjkRuns = lower.match(/[\u4e00-\u9fff]+/g) || [];
   for (const run of cjkRuns) {
@@ -344,6 +636,164 @@ var GENERIC_TITLES = /* @__PURE__ */ new Set([
 ]);
 function normalizeTitle(t) {
   return String(t || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+function extractRuleText(entry) {
+  if (!entry) return "";
+  if (entry.provenRule) return String(entry.provenRule).trim();
+  if (entry.procedure) return String(entry.procedure).trim();
+  if (entry.rule) return String(entry.rule).trim();
+  const str = String(entry.content || "");
+  const sections = str.split(/(?=^#{2,4}\s+)/m);
+  for (const sec of sections) {
+    const headerMatch = sec.match(/^#{2,4}\s+([^\r\n]+)/);
+    if (!headerMatch) continue;
+    const header = headerMatch[1].toLowerCase();
+    const body = sec.replace(/^#{2,4}\s+[^\r\n]+[\r\n]*/, "").trim();
+    if (/proven\s*rule|recommended|action|规则|建议|最佳实践|procedure/i.test(header)) {
+      return body;
+    }
+  }
+  return str.trim();
+}
+function extractAtomicConditions(text) {
+  const str = String(text || "").trim();
+  if (!str) return { when: {}, note: "" };
+  const when = {};
+  const lower = str.toLowerCase();
+  const osMatch = lower.match(/\b(?:os|platform)\s*[:=]\s*([a-zA-Z0-9_.-]+)\b/);
+  if (osMatch) {
+    let osVal = osMatch[1];
+    if (/(?:darwin|macos|osx|mac)/.test(osVal)) osVal = "darwin";
+    else if (/(?:linux|ubuntu|debian|alpine|centos)/.test(osVal)) osVal = "linux";
+    else if (/(?:win32|windows)/.test(osVal)) osVal = "win32";
+    when.os = osVal;
+  } else {
+    if (/\b(?:macos|darwin|osx)\b/.test(lower)) when.os = "darwin";
+    else if (/\b(?:linux|ubuntu|debian|alpine)\b/.test(lower)) when.os = "linux";
+    else if (/\b(?:windows|win32)\b/.test(lower)) when.os = "win32";
+  }
+  const nodeMatch = lower.match(/\b(?:node|node_version)\s*[:=]?\s*(?:v|version\s*)?([0-9]+)\b/);
+  if (nodeMatch) {
+    when.node = nodeMatch[1];
+  } else {
+    const nodeVerMatch = lower.match(/\bnode\s*(?:v?18|18\.\d+)\b/);
+    if (nodeVerMatch) when.node = "18";
+    const node20Match = lower.match(/\bnode\s*(?:v?20|20\.\d+)\b/);
+    if (node20Match) when.node = "20";
+    const node22Match = lower.match(/\bnode\s*(?:v?22|22\.\d+)\b/);
+    if (node22Match) when.node = "22";
+  }
+  const archMatch = lower.match(/\b(?:arch)\s*[:=]\s*([a-zA-Z0-9_.-]+)\b/);
+  if (archMatch) {
+    when.arch = archMatch[1];
+  } else if (/\b(?:arm64|aarch64)\b/.test(lower)) {
+    when.arch = "arm64";
+  } else if (/\b(?:x64|x86_64)\b/.test(lower)) {
+    when.arch = "x64";
+  }
+  const kvMatches = lower.matchAll(/\b([a-z0-9_-]+)\s*[:=]\s*([a-z0-9_.-]+)\b/g);
+  for (const m of kvMatches) {
+    const k = m[1];
+    const v = m[2];
+    if (!when[k] && !["http", "https", "preconditions", "ref", "rule_ref", "note"].includes(k)) {
+      when[k] = v;
+    }
+  }
+  return { when, note: str };
+}
+function parseBranchPreconditions(entry) {
+  if (!entry) return [];
+  if (Array.isArray(entry.preconditions)) {
+    return entry.preconditions.map((item) => ({
+      when: item && typeof item === "object" && item.when ? item.when : {},
+      rule_ref: item && typeof item === "object" && item.rule_ref ? String(item.rule_ref) : String(entry.id || ""),
+      note: item && typeof item === "object" && item.note ? String(item.note) : ""
+    }));
+  }
+  let text = "";
+  if (typeof entry.preconditions === "string" && entry.preconditions.trim()) {
+    text = entry.preconditions.trim();
+  } else if (entry.content) {
+    const match = String(entry.content).match(/###\s+(?:Preconditions\s*(?:&|and)?\s*Context|Preconditions|前置条件|环境)\s*\r?\n+([\s\S]*?)(?=\r?\n###|$)/i);
+    if (match) text = match[1].trim();
+  }
+  if (!text) {
+    return [{ when: {}, rule_ref: String(entry.id || ""), note: "" }];
+  }
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().startsWith("-"));
+  if (lines.length > 1) {
+    const branches = [];
+    for (const line of lines) {
+      const clean = line.replace(/^-\s*/, "").trim();
+      const parsed = extractAtomicConditions(clean);
+      const refMatch = clean.match(/\b(?:ref|rule_ref)\s*[:=]?\s*([a-zA-Z0-9_.-]+)\b/i);
+      branches.push({
+        when: parsed.when,
+        rule_ref: refMatch ? refMatch[1] : String(entry.id || ""),
+        note: parsed.note
+      });
+    }
+    return branches;
+  }
+  const single = extractAtomicConditions(text);
+  return [{
+    when: single.when,
+    rule_ref: String(entry.id || ""),
+    note: single.note
+  }];
+}
+function areConditionsEqual(w1, w2) {
+  const k1 = Object.keys(w1 || {}).sort();
+  const k2 = Object.keys(w2 || {}).sort();
+  if (k1.length !== k2.length) return false;
+  for (let i = 0; i < k1.length; i++) {
+    if (k1[i] !== k2[i] || String(w1[k1[i]]) !== String(w2[k2[i]])) return false;
+  }
+  return true;
+}
+function canMergeBranches(oldBranches, newBranches) {
+  if (!Array.isArray(oldBranches) || oldBranches.length === 0) return false;
+  if (!Array.isArray(newBranches) || newBranches.length === 0) return false;
+  const oldHasKeys = oldBranches.every((b) => Object.keys(b.when || {}).length > 0);
+  const newHasKeys = newBranches.every((b) => Object.keys(b.when || {}).length > 0);
+  if (!oldHasKeys || !newHasKeys) return false;
+  const oldKeys = new Set(oldBranches.flatMap((b) => Object.keys(b.when || {})));
+  const newKeys = new Set(newBranches.flatMap((b) => Object.keys(b.when || {})));
+  const sharedKeys = [...oldKeys].filter((k) => newKeys.has(k));
+  if (sharedKeys.length === 0) return false;
+  for (const nb of newBranches) {
+    for (const ob of oldBranches) {
+      if (areConditionsEqual(nb.when, ob.when)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+function mergeBranchPreconditions(oldBranches, newBranches, oldId, newId) {
+  const merged = [];
+  for (const b of oldBranches) {
+    merged.push({
+      when: b.when,
+      rule_ref: b.rule_ref || oldId,
+      note: b.note || ""
+    });
+  }
+  for (const b of newBranches) {
+    merged.push({
+      when: b.when,
+      rule_ref: b.rule_ref || newId,
+      note: b.note || ""
+    });
+  }
+  return merged;
+}
+function renderBranchPreconditionsMarkdown(branches) {
+  return branches.map((b) => {
+    const whenStr = Object.entries(b.when).map(([k, v]) => `${k}: ${v}`).join(", ");
+    const noteStr = b.note ? `: ${b.note}` : "";
+    return `- Branch [${whenStr}] (ref: ${b.rule_ref})${noteStr}`;
+  }).join("\n");
 }
 var MemoryReconciler = class {
   constructor(options = {}) {
@@ -374,16 +824,50 @@ var MemoryReconciler = class {
       const normOld = normalizeTitle(oldEntry.title);
       const normNew = normalizeTitle(newEntry.title);
       const isGeneric = GENERIC_TITLES.has(normOld) || GENERIC_TITLES.has(normNew);
-      const sameTopic = !isGeneric && normOld.length > 0 && normOld === normNew && (oldEntry.category || "workflow") === (newEntry.category || "workflow") && overlap > this.overlapThreshold;
+      const titleSim = normOld === normNew ? 1 : jaccard(tokenize(normOld), tokenize(normNew));
+      const sameTopic = !isGeneric && normOld.length > 0 && (normOld === normNew || titleSim >= 0.7) && (oldEntry.category || "workflow") === (newEntry.category || "workflow") && overlap > this.overlapThreshold;
       const explicitSupersede = Array.isArray(newEntry.supersedes) && newEntry.supersedes.includes(oldEntry.id);
       if (explicitSupersede || sameTopic) {
+        if (sameTopic && !explicitSupersede) {
+          const ruleOld2 = extractRuleText(oldEntry);
+          const ruleNew2 = extractRuleText(newEntry);
+          const tokensOldRule = tokenize(ruleOld2);
+          const tokensNewRule = tokenize(ruleNew2);
+          const ruleSimilarity = jaccard(tokensOldRule, tokensNewRule);
+          const polarityConflict2 = hasPolarityConflict(ruleOld2, ruleNew2);
+          if (ruleSimilarity >= 0.8 && !polarityConflict2) {
+            const oldBranches = parseBranchPreconditions(oldEntry);
+            const newBranches = parseBranchPreconditions(newEntry);
+            if (canMergeBranches(oldBranches, newBranches)) {
+              const mergedBranches = mergeBranchPreconditions(oldBranches, newBranches, oldEntry.id, newEntry.id);
+              const oldTs = new Date(oldEntry.last_validated_at || oldEntry.created_at || Date.now()).getTime();
+              const newTs = new Date(newEntry.last_validated_at || newEntry.created_at || Date.now()).getTime();
+              const mergedLastValidatedAt = new Date(Math.min(isNaN(oldTs) ? Date.now() : oldTs, isNaN(newTs) ? Date.now() : newTs)).toISOString();
+              merges.push({
+                type: "3way_branch_merge",
+                oldId: oldEntry.id,
+                oldTitle: oldEntry.title,
+                newId: newEntry.id,
+                newTitle: newEntry.title,
+                ruleSimilarity: Math.round(ruleSimilarity * 100),
+                mergedPreconditions: mergedBranches,
+                mergedLastValidatedAt,
+                reason: `3-Way Causal Branch Merge: compatible environmental preconditions detected with ${Math.round(ruleSimilarity * 100)}% rule similarity.`
+              });
+              continue;
+            }
+          }
+        }
+        const ruleOld = extractRuleText(oldEntry);
+        const ruleNew = extractRuleText(newEntry);
+        const polarityConflict = hasPolarityConflict(ruleOld, ruleNew);
         conflicts.push({
           oldId: oldEntry.id,
           oldTitle: oldEntry.title,
           newId: newEntry.id,
           newTitle: newEntry.title,
           overlap: Math.round(overlap * 100),
-          reason: explicitSupersede ? `Explicitly superseded by ${newEntry.id}.` : `Same lesson topic ('${newEntry.title}') with evolved procedure/specification.`
+          reason: explicitSupersede ? `Explicitly superseded by ${newEntry.id}.` : polarityConflict ? `Polarity conflict detected in rule recommendation ('${ruleOld}' vs '${ruleNew}').` : `Same lesson topic ('${newEntry.title}') with evolved procedure/specification.`
         });
         continue;
       }
@@ -442,9 +926,43 @@ var MemoryReconciler = class {
     const run = async () => {
       const existing = await memoryBank.listAll({ trustedOnly: true });
       const analysis = this.analyzeConsistency(existing, newEntry);
+      const branchMerges = analysis.merges.filter((m) => m.type === "3way_branch_merge");
+      for (const bm of branchMerges) {
+        const old = await memoryBank.get(bm.oldId, { trustedOnly: true });
+        if (old) {
+          old.status = "SUPERSEDED";
+          old.superseded_by = newEntry.id;
+          old.team_signature = null;
+          old.team_signer = null;
+          old.tags = Array.from(/* @__PURE__ */ new Set([...old.tags || [], "deprecated", "superseded"]));
+          old.content = `> \u26A0\uFE0F **SUPERSEDED / BRANCH MERGE NOTICE**: This earlier rule was merged into branch rule \`${newEntry.id}\` on ${(/* @__PURE__ */ new Date()).toISOString()}.
+> Reason: ${bm.reason}
+
+` + old.content;
+          await memoryBank.save(old, old.scope || scope);
+        }
+        newEntry.preconditions = bm.mergedPreconditions;
+        newEntry.supersedes = Array.from(/* @__PURE__ */ new Set([...newEntry.supersedes || [], bm.oldId]));
+        newEntry.last_validated_at = bm.mergedLastValidatedAt;
+        const branchMd = renderBranchPreconditionsMarkdown(bm.mergedPreconditions);
+        if (/###\s+(?:Preconditions\s*(?:&|and)?\s*Context|Preconditions|前置条件|环境)/i.test(newEntry.content)) {
+          newEntry.content = newEntry.content.replace(/(###\s+(?:Preconditions\s*(?:&|and)?\s*Context|Preconditions|前置条件|环境)\s*\r?\n+)([\s\S]*?)(?=\r?\n###|$)/i, `$1${branchMd}
+
+`);
+        } else {
+          newEntry.content = `### Preconditions & Context
+${branchMd}
+
+` + newEntry.content;
+        }
+      }
       for (const conflict of analysis.conflicts) {
         const old = await memoryBank.get(conflict.oldId, { trustedOnly: true });
         if (!old) continue;
+        old.status = "SUPERSEDED";
+        old.superseded_by = newEntry.id;
+        old.team_signature = null;
+        old.team_signer = null;
         old.tags = Array.from(/* @__PURE__ */ new Set([...old.tags || [], "deprecated", "superseded"]));
         old.content = `> \u26A0\uFE0F **SUPERSEDED / CONFLICT NOTICE**: This earlier rule was refuted or qualified by \`${newEntry.id}\` on ${(/* @__PURE__ */ new Date()).toISOString()}.
 > Reason: ${conflict.reason}
@@ -471,9 +989,11 @@ var MemoryReconciler = class {
         ...synthesizedProbe ? { synthesizedProbe } : {},
         reconciliationReport: {
           conflictsResolved: analysis.conflicts.length,
+          branchMergesResolved: branchMerges.length,
           relatedTopicsFound: analysis.merges.length,
           conflicts: analysis.conflicts,
-          merges: analysis.merges
+          merges: analysis.merges,
+          branchMerges
         }
       };
     };
@@ -733,18 +1253,92 @@ function memoryFileName(id) {
 }
 function parseFrontmatterBlock(rawMeta) {
   const meta = {};
-  for (const line of rawMeta.split(/\r?\n/)) {
-    const idx = line.indexOf(":");
-    if (idx === -1) continue;
-    const key = line.slice(0, idx).trim();
-    if (!key) continue;
-    const rawVal = line.slice(idx + 1).trim();
+  const lines = rawMeta.split(/\r?\n/);
+  let currentKey = null;
+  let currentBlockLines = [];
+  const flushBlock = () => {
+    if (!currentKey) return;
+    if (currentBlockLines.length === 0) return;
+    const blockText = currentBlockLines.join("\n");
     try {
-      meta[key] = JSON.parse(rawVal);
+      meta[currentKey] = JSON.parse(blockText);
+      currentBlockLines = [];
+      return;
     } catch {
-      meta[key] = rawVal.replace(/^["']|["']$/g, "");
+    }
+    const listItems = [];
+    let currentItem = null;
+    let inList = false;
+    for (const rawLine of currentBlockLines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith("- ")) {
+        inList = true;
+        if (currentItem) listItems.push(currentItem);
+        const itemContent = line.slice(2).trim();
+        if (itemContent.startsWith("{") && itemContent.endsWith("}")) {
+          try {
+            currentItem = JSON.parse(itemContent);
+          } catch {
+            currentItem = itemContent;
+          }
+        } else if (itemContent.includes(":")) {
+          currentItem = {};
+          const cIdx = itemContent.indexOf(":");
+          const k = itemContent.slice(0, cIdx).trim();
+          let v = itemContent.slice(cIdx + 1).trim();
+          try {
+            v = JSON.parse(v);
+          } catch {
+          }
+          currentItem[k] = v;
+        } else {
+          try {
+            currentItem = JSON.parse(itemContent);
+          } catch {
+            currentItem = itemContent.replace(/^["']|["']$/g, "");
+          }
+        }
+      } else if (inList && currentItem && typeof currentItem === "object" && line.includes(":")) {
+        const cIdx = line.indexOf(":");
+        const k = line.slice(0, cIdx).trim();
+        let v = line.slice(cIdx + 1).trim();
+        try {
+          v = JSON.parse(v);
+        } catch {
+        }
+        currentItem[k] = v;
+      }
+    }
+    if (currentItem) listItems.push(currentItem);
+    if (inList) {
+      meta[currentKey] = listItems;
+    } else {
+      meta[currentKey] = blockText.trim();
+    }
+    currentBlockLines = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const topLevelMatch = line.match(/^([a-zA-Z0-9_.-]+)\s*:(.*)$/);
+    if (topLevelMatch) {
+      flushBlock();
+      currentKey = topLevelMatch[1].trim();
+      const val = topLevelMatch[2].trim();
+      if (val) {
+        try {
+          meta[currentKey] = JSON.parse(val);
+        } catch {
+          meta[currentKey] = val.replace(/^["']|["']$/g, "");
+        }
+      } else {
+        currentBlockLines = [];
+      }
+    } else if (currentKey) {
+      currentBlockLines.push(line);
     }
   }
+  flushBlock();
   return meta;
 }
 var normalizeContent = (c) => String(c || "").replace(/\r\n/g, "\n").trim();
@@ -815,9 +1409,22 @@ var MemoryBank = class _MemoryBank {
     this.globalDir = options.globalDir || path4.join(os2.homedir(), ".dsh", "storages", "rsi", "memory");
     this.hasGlobalAccess = true;
     this.keyring = Keyring.for(options.keyFile || path4.join(path4.dirname(this.globalDir), ".integrity-key"));
+    this.teamIdentity = options.teamIdentity || this.keyring.getTeamIdentity({ create: false });
+    this.pinnedPubkeysFile = options.pinnedFile || (options.globalDir ? path4.join(path4.dirname(options.globalDir), "pinned_pubkeys.json") : DEFAULT_PINNED_PUBKEYS_FILE);
+    this.trustedPubkeys = options.trustedPubkeys || null;
     this.workspaceTrust = options.workspaceTrust === "all" ? "all" : "signed";
     this.maxEntryBytes = options.maxEntryBytes || DEFAULT_MAX_ENTRY_BYTES;
     this.cache = /* @__PURE__ */ new Map();
+  }
+  /** Retrieve the list of trusted team public keys for this workspace. */
+  getTrustedPubkeys() {
+    if (this.trustedPubkeys && Array.isArray(this.trustedPubkeys)) {
+      return this.trustedPubkeys;
+    }
+    if (this.workspaceRoot) {
+      return loadTrustedPubkeys(this.workspaceRoot, { pinnedFile: this.pinnedPubkeysFile });
+    }
+    return [];
   }
   /** Create the writable directories. Only called on writes. */
   async init(scope) {
@@ -865,18 +1472,64 @@ var MemoryBank = class _MemoryBank {
       last_validated_at,
       created_at,
       supersedes: normalizeList(entry.supersedes),
+      superseded_by: entry.superseded_by ? String(entry.superseded_by) : null,
+      preconditions: entry.preconditions || null,
+      team_signature: entry.team_signature || null,
+      team_signer: entry.team_signer || null,
       content: normalizeContent(entry.content)
     };
   }
   signaturePayload(c) {
+    return this.signaturePayloadV3(c);
+  }
+  signaturePayloadV3(c) {
+    return JSON.stringify([
+      "dsh-rsi-memory-v3",
+      c.id,
+      c.title,
+      c.category,
+      c.tags,
+      c.verified,
+      c.confidence,
+      c.status,
+      c.last_validated_at,
+      c.created_at,
+      c.supersedes,
+      c.superseded_by || null,
+      c.preconditions || null,
+      c.team_signer || null,
+      c.content
+    ]);
+  }
+  signaturePayloadV2(c) {
     return JSON.stringify(["dsh-rsi-memory-v2", c.id, c.title, c.category, c.tags, c.verified, c.confidence, c.status, c.last_validated_at, c.created_at, c.supersedes, c.content]);
   }
   signaturePayloadV1(c) {
     return JSON.stringify(["dsh-rsi-memory-v1", c.id, c.title, c.category, c.tags, c.verified, c.created_at, c.supersedes, c.content]);
   }
-  serializeEntry(entry, { sign = true } = {}) {
+  serializeEntry(entry, { sign = true, teamSign = false } = {}) {
     const c = this.canonical(entry);
-    const signature = sign ? this.keyring.sign(this.signaturePayload(c), { create: true }) : null;
+    const signature = sign ? this.keyring.sign(this.signaturePayloadV3(c), { create: true }) : null;
+    let teamSig = c.team_signature;
+    let teamSigner = c.team_signer;
+    if (teamSig) {
+      const pubkeys = this.getTrustedPubkeys();
+      const payloadV3 = this.signaturePayloadV3(c);
+      const payloadV2 = this.signaturePayloadV2(c);
+      const isSigValid = pubkeys.length > 0 && (verifyTeamAttestation(payloadV3, teamSig, pubkeys, { requirePinned: false }) || verifyTeamAttestation(payloadV2, teamSig, pubkeys, { requirePinned: false }));
+      if (!isSigValid) {
+        teamSig = null;
+        teamSigner = null;
+      }
+    }
+    if (teamSign) {
+      const ident = this.teamIdentity || this.keyring.getTeamIdentity({ create: false });
+      if (ident && ident.privateKey) {
+        teamSigner = ident.keyId || "team";
+        c.team_signer = teamSigner;
+        teamSig = signWithEd25519(this.signaturePayloadV3(c), ident.privateKey);
+      }
+    }
     const frontmatter = [
       "---",
       `id: ${JSON.stringify(c.id)}`,
@@ -890,7 +1543,11 @@ var MemoryBank = class _MemoryBank {
       `created_at: ${JSON.stringify(c.created_at)}`,
       `updated_at: ${JSON.stringify((/* @__PURE__ */ new Date()).toISOString())}`,
       ...c.supersedes.length ? [`supersedes: ${JSON.stringify(c.supersedes)}`] : [],
+      ...c.superseded_by ? [`superseded_by: ${JSON.stringify(c.superseded_by)}`] : [],
+      ...c.preconditions ? [`preconditions: ${JSON.stringify(c.preconditions)}`] : [],
       ...signature ? [`signature: ${JSON.stringify(signature)}`] : [],
+      ...teamSig ? [`team_signature: ${JSON.stringify(teamSig)}`] : [],
+      ...teamSigner ? [`team_signer: ${JSON.stringify(teamSigner)}`] : [],
       "---",
       ""
     ].join("\n");
@@ -924,22 +1581,72 @@ var MemoryBank = class _MemoryBank {
       confidence,
       status,
       last_validated_at,
+      superseded_by: meta.superseded_by || null,
+      preconditions: meta.preconditions || null,
+      team_signature: meta.team_signature || null,
+      team_signer: meta.team_signer || null,
       content: match[2],
       filePath
     };
   }
+  /**
+   * Verify trust of an entry, returning detailed attestation metadata.
+   * @param {object} entry
+   * @param {'global'|'workspace'} scope
+   * @returns {{trusted: boolean, signer: string|null, fingerprint: string|null}}
+   */
+  verifyTrust(entry, scope) {
+    if (scope === "global") return { trusted: true, signer: null, fingerprint: null };
+    if (this.workspaceTrust === "all") return { trusted: true, signer: entry.team_signer || null, fingerprint: null };
+    const can = this.canonical(entry);
+    const payloadV3 = this.signaturePayloadV3(can);
+    const payloadV2 = this.signaturePayloadV2(can);
+    const payloadV1 = this.signaturePayloadV1(can);
+    const hasV3Metadata = Boolean(can.preconditions || can.superseded_by || can.team_signer);
+    if (typeof entry.signature === "string") {
+      if (this.keyring.verify(payloadV3, entry.signature)) {
+        return { trusted: true, signer: null, fingerprint: null };
+      }
+      if (!hasV3Metadata && (this.keyring.verify(payloadV2, entry.signature) || this.keyring.verify(payloadV1, entry.signature))) {
+        return { trusted: true, signer: null, fingerprint: null };
+      }
+    }
+    const teamSig = entry.team_signature || (typeof entry.signature === "string" && entry.signature.startsWith("ed25519:") ? entry.signature.slice(8) : null);
+    if (teamSig) {
+      const pubkeys = this.getTrustedPubkeys();
+      if (pubkeys.length > 0) {
+        const attestationV3 = verifyTeamAttestation(payloadV3, teamSig, pubkeys, { requirePinned: true, pinnedFile: this.pinnedPubkeysFile });
+        if (attestationV3 && attestationV3.valid) {
+          return { trusted: true, signer: attestationV3.signer, fingerprint: attestationV3.fingerprint };
+        }
+        if (!hasV3Metadata) {
+          const attestationLegacy = verifyTeamAttestation(payloadV2, teamSig, pubkeys, { requirePinned: true, pinnedFile: this.pinnedPubkeysFile }) || verifyTeamAttestation(payloadV1, teamSig, pubkeys, { requirePinned: true, pinnedFile: this.pinnedPubkeysFile });
+          if (attestationLegacy && attestationLegacy.valid) {
+            return { trusted: true, signer: attestationLegacy.signer, fingerprint: attestationLegacy.fingerprint };
+          }
+        }
+      }
+    }
+    return { trusted: false, signer: null, fingerprint: null };
+  }
   /** Whether an entry read from `scope` is trusted under the bank's trust policy. */
   isTrusted(entry, scope) {
-    if (scope === "global") return true;
-    if (this.workspaceTrust === "all") return true;
-    if (typeof entry.signature !== "string") return false;
-    const can = this.canonical(entry);
-    return this.keyring.verify(this.signaturePayload(can), entry.signature) || this.keyring.verify(this.signaturePayloadV1(can), entry.signature);
+    return this.verifyTrust(entry, scope).trusted;
   }
-  /** Decorate a parsed entry with scope/trust, dropping the raw signature. */
+  /** Decorate a parsed entry with scope/trust, dropping the raw signature and setting verified signer. */
   decorate(parsed, scope, size) {
     const { signature, ...rest } = parsed;
-    const entry = { ...rest, scope, trusted: this.isTrusted(parsed, scope) };
+    const { trusted, signer, fingerprint } = this.verifyTrust(parsed, scope);
+    const entry = { ...rest, scope, trusted };
+    if (trusted && signer) {
+      entry.team_signer = signer;
+    } else {
+      delete entry.team_signer;
+    }
+    if (!trusted) {
+      delete entry.team_signature;
+    }
+    if (fingerprint) entry.team_fingerprint = fingerprint;
     if (size !== void 0) entry.size = size;
     return entry;
   }
@@ -976,8 +1683,9 @@ var MemoryBank = class _MemoryBank {
    * Save a memory entry (signed).
    * @param {object} entry
    * @param {'global'|'workspace'} [scope='workspace']
+   * @param {object} [options]
    */
-  async save(entry, scope = "workspace") {
+  async save(entry, scope = "workspace", options = {}) {
     if (!entry || !entry.id) throw new Error("Memory entry requires an id.");
     await this.init(scope);
     let targetDir;
@@ -987,7 +1695,7 @@ var MemoryBank = class _MemoryBank {
       throw new Error("No writable memory directory available.");
     }
     const fileName = memoryFileName(entry.id);
-    const serialized = this.serializeEntry(entry);
+    const serialized = this.serializeEntry(entry, options);
     const writeToDir = async (dir) => {
       const fullPath2 = path4.join(dir, fileName);
       const tmpPath = `${fullPath2}.${process.pid}.${Date.now()}.${crypto2.randomBytes(3).toString("hex")}.tmp`;
@@ -1270,10 +1978,10 @@ var MemoryBank = class _MemoryBank {
     return { migratedCount, entries: report };
   }
   /** Re-sign an existing entry after the user has reviewed it (used by `rsi trust`). */
-  async trust(id) {
+  async trust(id, { team = false } = {}) {
     const entry = await this.get(id);
     if (!entry) return null;
-    return this.save(entry, entry.scope);
+    return this.save(entry, entry.scope, { teamSign: team });
   }
   async delete(id) {
     let deleted = false;
@@ -2119,6 +2827,8 @@ async function gcReceipts(workdir = process.cwd(), maxAgeMs = 24 * 3600 * 1e3) {
 }
 
 // lib/core/exploration.js
+import fsSync2 from "node:fs";
+import path6 from "node:path";
 var DEFAULT_FACETS = Object.freeze([
   { id: "build-and-run", title: "Build & run", focus: "How the project is built, started, and packaged; required commands, scripts, entrypoints and their exact flags." },
   { id: "test-suite", title: "Test suite", focus: "How tests are discovered and executed, how to run a single test, current pass/fail state, flaky or slow areas." },
@@ -2192,11 +2902,17 @@ const known = A.knownLessons.length
   : '';
 
 function surveyPrompt(facet) {
+  const probes = (facet && Array.isArray(facet.recommendedProbes) && facet.recommendedProbes.length)
+    ? facet.recommendedProbes
+    : (Array.isArray(A.recommendedProbes) ? A.recommendedProbes : []);
+  const probeHint = probes.length
+    ? '\n\nRecommended verification probe commands for this stack:\n' + probes.map(function (p) { return '- ' + p; }).join('\n')
+    : '';
   return [
     '# RSI BROAD EXPLORATION — ' + facet.title,
     A.epistemic,
     '## Exploration objective', A.objective,
-    '## Your facet', facet.focus,
+    '## Your facet', facet.focus + probeHint,
     '## Rules', rules + known,
     '## Output', 'Return a summary, verified lessons, and up to 3 concrete followUps (open questions worth a deeper probe).'
   ].join('\n\n');
@@ -2301,16 +3017,188 @@ function resolveFacets(facets) {
   if (!Array.isArray(facets) || facets.length === 0) return DEFAULT_FACETS.map((f) => ({ ...f }));
   return facets.map((item, index) => {
     if (item && typeof item === "object") {
-      return { id: slugify(item.id || item.title || "facet-" + (index + 1)), title: String(item.title || item.id || "Facet " + (index + 1)), focus: String(item.focus || item.title || "") };
+      return {
+        id: slugify(item.id || item.title || "facet-" + (index + 1)),
+        title: String(item.title || item.id || "Facet " + (index + 1)),
+        focus: String(item.focus || item.title || ""),
+        ...Array.isArray(item.recommendedProbes) ? { recommendedProbes: item.recommendedProbes.map(String) } : {}
+      };
     }
     const preset = DEFAULT_FACETS.find((f) => f.id === item);
     if (preset) return { ...preset };
     return { id: slugify(item, "facet-" + (index + 1)), title: String(item), focus: String(item) };
   });
 }
+function detectTechStack(repoPath) {
+  if (!repoPath || typeof repoPath !== "string") return [];
+  const detected = [];
+  const fileExists = (f) => {
+    try {
+      return fsSync2.existsSync(path6.join(repoPath, f));
+    } catch {
+      return false;
+    }
+  };
+  const readFileSafe = (f) => {
+    try {
+      return fsSync2.readFileSync(path6.join(repoPath, f), "utf-8");
+    } catch {
+      return null;
+    }
+  };
+  if (fileExists("package.json")) {
+    const raw = readFileSafe("package.json");
+    let pkg = {};
+    try {
+      pkg = JSON.parse(raw);
+    } catch {
+    }
+    const scripts = pkg.scripts || {};
+    const recommendedProbes = [];
+    if (fileExists("pnpm-lock.yaml")) {
+      recommendedProbes.push(scripts.test ? "pnpm test" : "pnpm -v");
+      if (scripts.lint) recommendedProbes.push("pnpm run lint");
+    } else if (fileExists("yarn.lock")) {
+      recommendedProbes.push(scripts.test ? "yarn test" : "yarn -v");
+      if (scripts.lint) recommendedProbes.push("yarn run lint");
+    } else if (fileExists("bun.lockb") || fileExists("bun.lock")) {
+      recommendedProbes.push(scripts.test ? "bun test" : "bun -v");
+      if (scripts.lint) recommendedProbes.push("bun run lint");
+    } else {
+      recommendedProbes.push(scripts.test ? "npm test" : "node --version");
+      if (scripts.lint) recommendedProbes.push("npm run lint");
+    }
+    recommendedProbes.push("node --version");
+    const scriptKeys = Object.keys(scripts).map((k) => String(k).replace(/[^a-zA-Z0-9_:.-]/g, "").slice(0, 32)).filter(Boolean).slice(0, 5).join(", ");
+    detected.push({
+      id: "stack-nodejs",
+      name: "Node.js & JavaScript/TypeScript",
+      manifest: "package.json",
+      recommendedProbes: [...new Set(recommendedProbes)],
+      facet: {
+        id: "facet-stack-nodejs",
+        title: "Node.js & JS/TS Toolchain",
+        focus: `Inspect package.json (${pkg.type === "module" ? "ESM" : "CommonJS"}), dependencies, scripts (${scriptKeys || "none"}), and Node.js runtime compatibility.`,
+        recommendedProbes: [...new Set(recommendedProbes)]
+      }
+    });
+  }
+  if (fileExists("Cargo.toml")) {
+    detected.push({
+      id: "stack-rust",
+      name: "Rust & Cargo",
+      manifest: "Cargo.toml",
+      recommendedProbes: ["cargo check", "cargo test --no-run", "cargo test"],
+      facet: {
+        id: "facet-stack-rust",
+        title: "Rust & Cargo Toolchain",
+        focus: "Inspect Cargo.toml workspace layout, dependencies, target flags, cargo check/test, and clippy lints.",
+        recommendedProbes: ["cargo check", "cargo test --no-run", "cargo test"]
+      }
+    });
+  }
+  if (fileExists("go.mod")) {
+    detected.push({
+      id: "stack-go",
+      name: "Go Modules",
+      manifest: "go.mod",
+      recommendedProbes: ["go test ./...", "go vet ./...", "go version"],
+      facet: {
+        id: "facet-stack-go",
+        title: "Go Toolchain & Module Architecture",
+        focus: "Inspect go.mod modules, build tags, dependencies, test conventions, and goroutine safety.",
+        recommendedProbes: ["go test ./...", "go vet ./...", "go version"]
+      }
+    });
+  }
+  if (fileExists("pyproject.toml") || fileExists("requirements.txt") || fileExists("Pipfile") || fileExists("setup.py")) {
+    const manifest = fileExists("pyproject.toml") ? "pyproject.toml" : fileExists("requirements.txt") ? "requirements.txt" : "setup.py";
+    detected.push({
+      id: "stack-python",
+      name: "Python Ecosystem",
+      manifest,
+      recommendedProbes: ["pytest", "python3 -m unittest", "python3 --version"],
+      facet: {
+        id: "facet-stack-python",
+        title: "Python Environment & Test Frameworks",
+        focus: `Inspect ${manifest}, virtual environment management (uv/poetry/pip), pytest fixtures, and type constraints.`,
+        recommendedProbes: ["pytest", "python3 -m unittest", "python3 --version"]
+      }
+    });
+  }
+  if (fileExists("Dockerfile") || fileExists("docker-compose.yml") || fileExists("compose.yaml")) {
+    const manifest = fileExists("Dockerfile") ? "Dockerfile" : "docker-compose.yml";
+    detected.push({
+      id: "stack-docker",
+      name: "Docker / Containerization",
+      manifest,
+      recommendedProbes: fileExists("Dockerfile") ? ["cat Dockerfile"] : ["cat docker-compose.yml"],
+      facet: {
+        id: "facet-stack-docker",
+        title: "Container & Docker Architecture",
+        focus: `Inspect ${manifest}, base image security, multistage build layers, volume mounts, and network exposure.`,
+        recommendedProbes: fileExists("Dockerfile") ? ["cat Dockerfile"] : ["cat docker-compose.yml"]
+      }
+    });
+  }
+  if (fileExists("pom.xml") || fileExists("build.gradle") || fileExists("build.gradle.kts")) {
+    const manifest = fileExists("pom.xml") ? "pom.xml" : "build.gradle";
+    detected.push({
+      id: "stack-jvm",
+      name: "JVM / Java / Kotlin",
+      manifest,
+      recommendedProbes: ["java -version"],
+      facet: {
+        id: "facet-stack-jvm",
+        title: "JVM Build & Test Infrastructure",
+        focus: `Inspect ${manifest}, JDK version requirements, build lifecycles, and test suites.`,
+        recommendedProbes: ["java -version"]
+      }
+    });
+  }
+  if (fileExists("Makefile") || fileExists("CMakeLists.txt")) {
+    const manifest = fileExists("Makefile") ? "Makefile" : "CMakeLists.txt";
+    detected.push({
+      id: "stack-native",
+      name: "Native / Makefile / C/C++",
+      manifest,
+      recommendedProbes: ["gcc --version", "clang --version"],
+      facet: {
+        id: "facet-stack-native",
+        title: "Native Build Targets & Toolchain",
+        focus: `Inspect ${manifest}, targets, compiler flags, and build prerequisites.`,
+        recommendedProbes: ["gcc --version", "clang --version"]
+      }
+    });
+  }
+  for (const item of detected) {
+    const safe = item.recommendedProbes.filter((cmd) => DEFAULT_PROBE_POLICY.check(cmd).ok);
+    item.recommendedProbes = [...new Set(safe)];
+    if (item.facet) {
+      item.facet.recommendedProbes = [...new Set(safe)];
+    }
+  }
+  return detected;
+}
+function discoverAdaptiveFacets(repoPath, baseFacets = DEFAULT_FACETS) {
+  const detected = detectTechStack(repoPath);
+  const facets = resolveFacets(baseFacets);
+  const existingIds = new Set(facets.map((f) => f.id));
+  for (const item of detected) {
+    if (item.facet && !existingIds.has(item.facet.id)) {
+      facets.push(item.facet);
+      existingIds.add(item.facet.id);
+    }
+  }
+  const recommendedProbes = Array.from(new Set(
+    detected.flatMap((d) => d.recommendedProbes || [])
+  ));
+  return { facets, detectedTechStacks: detected, recommendedProbes };
+}
 var ExplorationPlanner = class {
   /**
    * Build the workflow request for a broad exploration run.
+   * Dynamically adapts to detected repository tech stacks (Cargo, go.mod, package.json, etc.).
    * @param {object} options
    * @param {string} options.repoPath - absolute repository path to explore
    * @param {string} [options.objective]
@@ -2325,6 +3213,16 @@ var ExplorationPlanner = class {
   buildWorkflow(options = {}) {
     if (!options.repoPath) throw new Error("ExplorationPlanner.buildWorkflow requires repoPath");
     const clampInt = (v, d, lo, hi) => Math.min(hi, Math.max(lo, Number.isInteger(v) ? v : d));
+    const detected = detectTechStack(options.repoPath);
+    let resolvedFacets;
+    if (options.facets && options.facets.length > 0) {
+      resolvedFacets = resolveFacets(options.facets);
+    } else {
+      resolvedFacets = discoverAdaptiveFacets(options.repoPath, DEFAULT_FACETS).facets;
+    }
+    const recommendedProbes = Array.from(new Set(
+      detected.flatMap((d) => d.recommendedProbes || [])
+    ));
     return {
       meta: {
         name: "rsi-broad-exploration",
@@ -2335,13 +3233,15 @@ var ExplorationPlanner = class {
       args: {
         repoPath: String(options.repoPath),
         objective: String(options.objective || "Learn how to build, test, and safely change this repository; capture reusable, verified lessons."),
-        facets: resolveFacets(options.facets),
+        facets: resolvedFacets,
         waves: clampInt(options.waves, 2, 1, 2),
         maxFollowUps: clampInt(options.maxFollowUps, 6, 0, 20),
         maxLessonsPerAgent: clampInt(options.maxLessonsPerAgent, 5, 1, 20),
         verify: options.verify !== false,
         knownLessons: Array.isArray(options.knownLessons) ? options.knownLessons.map(String).slice(0, 50) : [],
         epistemic: renderEpistemicSection(),
+        detectedTechStacks: detected.map((d) => ({ id: d.id, name: d.name, manifest: d.manifest, recommendedProbes: d.recommendedProbes })),
+        recommendedProbes,
         schemas: { lesson: LESSON_SCHEMA, verdict: VERDICT_SCHEMA }
       }
     };
@@ -2615,11 +3515,16 @@ async function main() {
       const treeSha = await bank.computeTreeSha256();
       let activeReceipts = 0;
       try {
-        const rFiles = fs5.readdirSync(path6.join(process.cwd(), ".rsi", "receipts"));
+        const rFiles = fs5.readdirSync(path7.join(process.cwd(), ".rsi", "receipts"));
         activeReceipts = rFiles.filter((f) => f.endsWith(".json")).length;
       } catch {
       }
       const probes = await loadRegressionProbes(process.cwd());
+      const stacks = detectTechStack(process.cwd());
+      const stackSummary = stacks.length ? stacks.map((s) => s.name).join(", ") : "Generic (no recognized manifest)";
+      const teamPubkeys = loadTrustedPubkeys(process.cwd());
+      const teamIdent = keyring.getTeamIdentity({ create: false });
+      const teamStatus = teamIdent ? `${teamIdent.keyId} (active)` : "(none configured)";
       console.log("=== RSIAgent DSH Memory Bank Status ===");
       console.log(`Global Memory Dir:    ${bank.globalDir}`);
       console.log(`Workspace Memory Dir: ${bank.workspaceDir || "(none)"}`);
@@ -2627,6 +3532,9 @@ async function main() {
       console.log(`Tree SHA-256 Digest:  ${treeSha}`);
       console.log(`Cached Receipts:      ${activeReceipts}`);
       console.log(`Regression Probes:    ${probes.length}`);
+      console.log(`Detected Tech Stacks: ${stackSummary}`);
+      console.log(`Team Identity:        ${teamStatus}`);
+      console.log(`Trusted Team Pubkeys: ${teamPubkeys.length}`);
       break;
     }
     case "list": {
@@ -2634,7 +3542,12 @@ async function main() {
       console.log(`
 === Durable Memory Entries (${all.length}) ===`);
       for (const entry of all) {
-        const trustBadge = entry.trusted ? "trusted" : "\u26A0\uFE0F UNTRUSTED (unsigned)";
+        let trustBadge;
+        if (entry.trusted) {
+          trustBadge = entry.team_signer ? `trusted (team: ${entry.team_signer})` : "trusted";
+        } else {
+          trustBadge = "\u26A0\uFE0F UNTRUSTED (unsigned)";
+        }
         console.log(sanitizeGuidanceMarkers(`- [${entry.id}] (${entry.category || "general"}) ${entry.title}`));
         if (entry.tags?.length) console.log(sanitizeGuidanceMarkers(`  Tags: ${entry.tags.join(", ")}`));
         console.log(`  Scope: ${entry.scope} | Trust: ${trustBadge} | Confidence: ${entry.confidence || "VERIFIED"} | Status: ${entry.status || "ACTIVE"} | Size: ${entry.size}B | Path: ${entry.filePath}`);
@@ -2644,15 +3557,111 @@ async function main() {
     case "trust": {
       const id = positional[0] || flags.id;
       if (!id) {
-        console.error("Usage: rsi trust <entry-id>");
+        console.error("Usage: rsi trust <entry-id> [--team]");
         process.exit(1);
       }
-      const res = await bank.trust(id);
+      const withTeam = Boolean(flags.team || flags.t);
+      const res = await bank.trust(id, { team: withTeam });
       if (!res) {
         console.error(`Entry "${id}" not found.`);
         process.exit(1);
       }
-      console.log(`\u2705 Trusted and signed entry [${id}] at ${res.path}`);
+      const teamMsg = withTeam ? " (with Ed25519 team attestation)" : "";
+      console.log(`\u2705 Trusted and signed entry [${id}] at ${res.path}${teamMsg}`);
+      break;
+    }
+    case "team-keygen":
+    case "keygen": {
+      const id = flags.id || positional[0] || void 0;
+      const identFile = DEFAULT_TEAM_IDENTITY_FILE;
+      if (loadTeamIdentity(identFile) && !flags.force) {
+        console.error(`Error: Team identity already exists at ${identFile}. Run with --force to overwrite.`);
+        process.exit(1);
+      }
+      const keypair = generateTeamKeyPair(id);
+      saveTeamIdentity(keypair, identFile, { force: Boolean(flags.force) });
+      pinPubkey(keypair.publicKey, { id: keypair.keyId, note: `Local identity on ${os3.hostname()}` });
+      const addToWorkspace = Boolean(flags["add-to-workspace"] || flags.addToWorkspace);
+      if (addToWorkspace) {
+        if (fs5.existsSync(path7.join(process.cwd(), ".rsi"))) {
+          addTrustedPubkey(process.cwd(), {
+            id: keypair.keyId,
+            publicKey: keypair.publicKey,
+            autoPin: true,
+            note: `Local identity on ${os3.hostname()}`
+          });
+          console.log(`\u2705 Added public key [${keypair.keyId}] to workspace .rsi/trusted_pubkeys.json`);
+        } else {
+          console.log(`\u26A0\uFE0F Workspace .rsi directory not found in ${process.cwd()}, skipped adding to workspace.`);
+        }
+      }
+      console.log(`\u2705 Generated team Ed25519 keypair [${keypair.keyId}]`);
+      console.log(`Identity File: ${identFile}`);
+      console.log("\nPublic Key:\n" + keypair.publicKey);
+      if (!addToWorkspace) {
+        console.log("To share with teammates, add this public key to the workspace keyring using:");
+        console.log(`  rsi trust-key "<public-key-pem>" --id ${keypair.keyId}`);
+        console.log("or run keygen with --add-to-workspace.");
+      } else {
+        console.log("Public key added to .rsi/trusted_pubkeys.json. Share with teammates via Git.");
+      }
+      break;
+    }
+    case "team-pubkey":
+    case "pubkey": {
+      const ident = keyring.getTeamIdentity({ create: false });
+      if (!ident || !ident.publicKey) {
+        console.error('No team identity found on this machine. Run "rsi team-keygen" first.');
+        process.exit(1);
+      }
+      console.log(`Team Identity: [${ident.keyId}]`);
+      console.log("\nPublic Key:\n" + ident.publicKey);
+      break;
+    }
+    case "trust-key":
+    case "pin-key":
+    case "add-key": {
+      let keyInput = positional[0] || flags.key;
+      const keyId = flags.id || flags.name || void 0;
+      const note = flags.note || "";
+      if (!keyInput) {
+        console.error("Usage: rsi trust-key <key-id|fingerprint|pem-or-path> [--id <name>] [--note <text>]");
+        process.exit(1);
+      }
+      const existingKeys = loadTrustedPubkeys(process.cwd());
+      const matched = existingKeys.find((k) => k.id === keyInput || k.fingerprint === keyInput || k.fingerprint.slice(7) === keyInput);
+      let rec;
+      if (matched) {
+        pinPubkey(matched.publicKey, { id: matched.id, note: note || matched.note || "Pinned via trust-key" });
+        rec = { ...matched, pinned: true };
+        console.log(`\u2705 Pinned trusted team key [${rec.id}] (${rec.fingerprint}) locally in user keyring.`);
+      } else {
+        if (fs5.existsSync(keyInput)) {
+          keyInput = fs5.readFileSync(keyInput, "utf-8");
+        }
+        rec = addTrustedPubkey(process.cwd(), {
+          id: keyId,
+          publicKey: keyInput,
+          note,
+          autoPin: true
+        });
+        console.log(`\u2705 Added and pinned trusted team public key [${rec.id}] (${rec.fingerprint}) in .rsi/trusted_pubkeys.json`);
+      }
+      break;
+    }
+    case "list-keys": {
+      const keys = loadTrustedPubkeys(process.cwd());
+      console.log(`
+=== Trusted Team Public Keys in Workspace (${keys.length}) ===`);
+      if (keys.length === 0) {
+        console.log("No trusted team keys found in .rsi/trusted_pubkeys.json.");
+      } else {
+        for (const k of keys) {
+          const pinStatus = k.pinned ? " [PINNED]" : " [UNPINNED - PENDING APPROVAL]";
+          console.log(`- [${k.id}] ${k.fingerprint}${pinStatus}${k.note ? " (" + k.note + ")" : ""}`);
+          if (k.addedAt) console.log(`  Added: ${k.addedAt}`);
+        }
+      }
       break;
     }
     case "context": {
@@ -2893,6 +3902,17 @@ ${probeRes.stderr}` : "",
       const objective = flags.goal || positional.join(" ") || void 0;
       const known = (await bank.listAll()).map((e) => e.title);
       const request = new ExplorationPlanner().buildWorkflow({ repoPath: process.cwd(), objective, knownLessons: known });
+      if (flags.summary || flags.s) {
+        console.log("=== RSIAgent Phase 1 Adaptive Exploration Plan ===\n");
+        console.log(`Objective:           ${request.args.objective}`);
+        console.log(`Detected Tech Stacks: ${request.args.detectedTechStacks?.map((s) => s.name).join(", ") || "None"}`);
+        console.log(`Recommended Probes:   ${request.args.recommendedProbes?.join("; ") || "None"}`);
+        console.log(`Facets (${request.args.facets.length}):`);
+        for (const f of request.args.facets) {
+          console.log(`  - [${f.id}] ${f.title}: ${f.focus}`);
+        }
+        break;
+      }
       console.log(JSON.stringify(request, null, 2));
       break;
     }
@@ -2926,11 +3946,11 @@ ${probeRes.stderr}` : "",
     }
     case "skill":
     case "install-skill": {
-      const __dirname = path6.dirname(fileURLToPath(import.meta.url));
-      const srcDir = path6.resolve(__dirname, "..", "skills", "rsi");
-      const targetDir = path6.join(os3.homedir(), ".agents", "skills", "rsi");
+      const __dirname = path7.dirname(fileURLToPath(import.meta.url));
+      const srcDir = path7.resolve(__dirname, "..", "skills", "rsi");
+      const targetDir = path7.join(os3.homedir(), ".agents", "skills", "rsi");
       if (flags.print || flags.p || positional[0] === "--print" || positional[0] === "-p") {
-        const skillPath = path6.join(srcDir, "SKILL.md");
+        const skillPath = path7.join(srcDir, "SKILL.md");
         if (fs5.existsSync(skillPath)) {
           console.log(fs5.readFileSync(skillPath, "utf8"));
         } else {
@@ -2939,7 +3959,7 @@ ${probeRes.stderr}` : "",
         break;
       }
       try {
-        fs5.mkdirSync(path6.dirname(targetDir), { recursive: true });
+        fs5.mkdirSync(path7.dirname(targetDir), { recursive: true });
         fs5.cpSync(srcDir, targetDir, { recursive: true });
         console.log(`\u2705 RSI Skill successfully installed to: ${targetDir}`);
       } catch (err) {
@@ -2958,12 +3978,16 @@ ${probeRes.stderr}` : "",
     }
     default: {
       console.log(`
-RSIAgent (DSH) \u2014 Recursive Self-Improvement CLI Tool (v0.4.0)
+RSIAgent (DSH) \u2014 Recursive Self-Improvement CLI Tool (v0.5.0)
 
 Usage:
-  rsi status [--gc] [--migrate]          Show bank status, run receipt GC or schema migration
+  rsi status [--gc] [--migrate]          Show bank status, tech stacks, team identity, and GC
   rsi list                               List all active memory entries
-  rsi trust <id>                         Sign and trust an unsigned workspace memory entry
+  rsi trust <id> [--team]                Sign and trust memory entry (with local HMAC or team key)
+  rsi team-keygen [--id <name>]          Generate Ed25519 team identity
+  rsi team-pubkey                        Display current machine's team public key
+  rsi trust-key <key|file> [--id <name>] Add trusted team public key to workspace
+  rsi list-keys                          List all trusted team keys in workspace
   rsi context --task "<objective>"       Display Epistemic Core and dynamic Top-K memory recall
   rsi query "<text>" [--tags a,b]        Search memory bank using BM25F ranking
   rsi verify --target "<file>" --probe "<cmd>" [--memory-ids "<ids>"] [--sandbox host|docker]
@@ -2971,7 +3995,7 @@ Usage:
   rsi distill --target "<file>" --title "<title>" --rule "<rule>" --evidence "<ev>"
                                          Distill causal lesson and synthesize regression probe
   rsi regression [--sandbox host|docker] Replay all synthesized regression probes in .rsi/probes/
-  rsi explore [--goal "<objective>"]     Emit Phase 1 broad-exploration workflow request
+  rsi explore [--goal "<objective>"]     Emit Phase 1 adaptive exploration workflow request
   rsi practice [--target "<file>" --failure "<err>" --probe "<cmd>"]
                                          Emit Phase 2 deliberate practice workflow
   rsi skill [--print]                    Install or print the built-in RSI skill

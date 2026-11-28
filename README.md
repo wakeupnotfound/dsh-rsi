@@ -47,6 +47,25 @@ v0.3.0 重点完成了单 Skill 跨生态独立闭环与基于 BM25F 的检索�
 - **动态 Top-K 上下文注入**：从当前会话提取最新任务指令作为检索词，调用 BM25F 动态召回 Top-5 `ACTIVE` 记忆直接注入核心摘要，其余条目展示统计计数，彻底根治上下文膨胀（Context Bloat）。
 - **存量记忆平滑迁移**：`rsi status --migrate` 支持将 v0.2.0 遗留记忆文件平滑迁移至包含 `confidence`、`status`、`last_validated_at` 的 v0.3.0 规范格式并完成重签名。
 
+### 3. v0.4.0 回归探针与安全守门
+- **回归探针自动合成（.rsi/probes/）**：经验提炼时自动将验证探针提取沉淀为防回归测试脚本，`rsi regression` 强制执行白名单二次校验并在 60 秒时限内顺序回放。
+- **工作区防污染快照（Workspace Snapshot Guard）**：执行前后比对 Git porcelain 状态，阻断产生脏文件或隐式污染的探针。
+- **交付守门（Session Gatekeeper）**：未通过物理验证时拦截会话完结，杜绝虚假汇报完成。
+
+### 4. v0.5.0 自适应探索、团队信任环与三方分支合并
+- **自适应技术栈探索（Adaptive Facet Discovery）**：自动嗅探 `package.json`、`Cargo.toml`、`go.mod`、`pyproject.toml`、`Dockerfile` 等，动态生成与项目匹配的探索 Facet，清洗潜在注入字符，并严格保证所有推荐探针均通过白名单安全策略。
+- **Ed25519 团队密钥环与本地 TOFU 固定信任模型**：
+  - 本地生成管理 Ed25519 密钥（`rsi team-keygen`），私钥仅保存在本地全局用户目录（`~/.dsh/storages/rsi/`），永不落入代码仓库。
+  - 只有显式团队审核命令（`rsi trust <id> --team`）才会附带 Ed25519 签名；日常自动化提炼与保存决不自动签署团队签名。
+  - 本地 TOFU（Trust On First Use）Key Pinning 机制：拉取 Git 仓库中 `.rsi/trusted_pubkeys.json` 的公钥必须由本机显式固定（`rsi trust-key <id|fingerprint>`）后才被判定有效，彻底防御来自恶意 PR 的伪造公钥注入攻击。
+  - v3 签名载荷（Payload v3）：将 `preconditions`、`superseded_by`、`team_signer` 等结构性元数据纳入不可篡改签名保护，杜绝降级攻击与未授权元数据篡改。
+  - 记忆条目被替代或变更时，自动剥离失效的过期团队签名，保持密码学语义纯净。
+- **因果三方分支合并（3-Way Branch Reconciliation）**：
+  - 当发现同一主题但在不同环境（如 `os: darwin` vs `os: linux`、`node: 18` vs `node: 20`）下生效的规程时，检查共同判别维度（discriminator keys），将互斥的前置条件合并为结构化分支规则表（Branch Preconditions），保留因果上下文。
+- **Git 协同配置建议**：
+  - 建议在 `.gitignore` 中放行 `.rsi/memory/`、`.rsi/probes/` 与 `.rsi/trusted_pubkeys.json` 进入版本控制（例如 `.rsi/*` 配合 `!.rsi/memory/`、`!.rsi/probes/`、`!.rsi/trusted_pubkeys.json`）；
+  - 建议为 `.rsi/` 配置 `CODEOWNERS`，保障团队记忆审查。
+
 ---
 
 ## 痛点与核心价值
@@ -197,7 +216,7 @@ skills/rsi/
 |-- SKILL.md                          # 双模自适应路由指令与认识论执行协议
 |-- _meta.json                        # Skill 元数据配置（v0.3.0）
 |-- scripts/
-|     └── rsi-cli.mjs                 # 零外部依赖自包含单文件 CLI（体积约 103KB）
+|     └── rsi-cli.mjs                 # 零外部依赖自包含单文件 CLI（体积约 150KB）
 └── references/                       # 按需懒加载的参考规程
       |-- epistemic-core.md           # E1-E6 认识论六大准则操作手册
       |-- double-blind-verification.md# 独立双盲盲审、探针白名单与疑点不变量协议
@@ -400,8 +419,9 @@ dsh-rsi/
 - [x] **v0.2.0 自探索与练习**：Phase 1 并行波次探索与 Phase 2 失败驱动刻意练习工作流。
 - [x] **v0.3.0-alpha (M1) 单 Skill 独立闭环**：回执缓存与任务绑定、全命令 CLI、零依赖单文件打包、双模自适应分级路由。
 - [x] **v0.3.0 (M2) BM25F 检索与生命周期**：纯 JS 字段加权 BM25F 算法、效用统计 Sidecar、自动降级状态机、动态 Top-K 上下文注入。
-- [ ] **v0.4.0 (M3) 回归探针与安全守门**：历史经验自动沉淀为回归测试探针、工作区防污染快照检查、任务交付自动化守门机制。
-- [ ] **v0.5.0 ~ v1.0.0 (M4) 团队共享与 MCP 生态**：Ed25519 团队公钥环验签、自适应技术栈探索、标准 MCP Server 跨生态分发。
+- [x] **v0.4.0 (M3) 回归探针与安全守门**：历史经验自动沉淀为回归测试探针、工作区防污染快照检查、任务交付自动化守门机制。
+- [x] **v0.5.0 (M4) 自适应探索、团队信任环与三方分支合并**：多技术栈自动探测与自适应 Facet 注入、Ed25519 团队密钥环与本地 TOFU 固定信任模型、因果三方分支合并（3-Way Branch Reconciliation）。
+- [ ] **v1.0.0 标准 MCP 生态跨平台分发**：标准 Model Context Protocol Server 原生适配。
 
 ---
 

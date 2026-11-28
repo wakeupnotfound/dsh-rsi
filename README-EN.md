@@ -200,7 +200,7 @@ skills/rsi/
 |-- SKILL.md                          # Dual-mode adaptive routing instructions & protocol
 |-- _meta.json                        # Skill metadata (v0.3.0)
 |-- scripts/
-|     └── rsi-cli.mjs                 # Zero-dependency single-file CLI (~103KB)
+|     └── rsi-cli.mjs                 # Zero-dependency single-file CLI (~150KB)
 └── references/                       # Lazy-loaded references
       |-- epistemic-core.md           # E1-E6 axioms operational reference
       |-- double-blind-verification.md# Verifier runtime, probe allowlist & doubt invariant
@@ -403,8 +403,9 @@ dsh-rsi/
 - [x] **v0.2.0 Autonomous Exploration & Practice**: Phase 1 parallel-wave exploration and Phase 2 failure-driven deliberate practice workflows.
 - [x] **v0.3.0-alpha (M1) Standalone Single-Skill Closed-Loop**: Receipt caching & task binding, full CLI subcommands, zero-dependency bundled CLI, dual-mode adaptive routing.
 - [x] **v0.3.0 (M2) BM25F Retrieval & Lifecycle Quality**: Pure JS field-weighted BM25F algorithm, stats sidecar, automated PROBATION downgrade, dynamic Top-K context injection.
-- [ ] **v0.4.0 (M3) Regression Probes & Automated Guarding**: Standardized regression probe synthesizer, workspace pollution snapshot guards, task completion guarding hooks.
-- [ ] **v0.5.0 ~ v1.0.0 (M4) Team Sharing & MCP Ecosystem**: Ed25519 team public-key attestation, adaptive tech-stack exploration, standard MCP Server distribution.
+- [x] **v0.4.0 (M3) Regression Probes & Automated Guarding**: Standardized regression probe synthesizer, workspace pollution snapshot guards, task completion guarding hooks.
+- [x] **v0.5.0 (M4) Adaptive Exploration, Team Keyring & 3-Way Branch Reconciliation**: Multi-stack detection and adaptive facets, Ed25519 team attestation with local TOFU key pinning, and 3-way causal branch reconciliation.
+- [ ] **v1.0.0 Standard MCP Ecosystem Distribution**: Standard Model Context Protocol Server native adapter.
 
 ---
 

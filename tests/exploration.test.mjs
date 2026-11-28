@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ExplorationPlanner, DEFAULT_FACETS, LESSON_SCHEMA, VERDICT_SCHEMA, lessonToEntry, resolveFacets } from '../lib/core/exploration.js';
+import { DEFAULT_PROBE_POLICY } from '../lib/core/probe-policy.js';
 import { runWorkflowScript, schemaViolations } from './helpers/workflow-sim.mjs';
 
 const lesson = (title, extra = {}) => ({
@@ -186,4 +187,65 @@ test('lessonToEntry and MemoryBank preserve distinct CJK titles without collisio
   const rDiff2 = await bank.get(diffPitfall2.id);
   assert.ok(rDiff1.content.includes('未设超时导致 SQLITE_BUSY 报错'), 'First pitfall must survive on disk');
   assert.ok(rDiff2.content.includes('事务锁未释放导致死锁'), 'Second pitfall must survive on disk');
+});
+
+test('v0.5.0 Adaptive Facet Discovery detects tech stacks and injects recommended probes', async (t) => {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const os = await import('node:os');
+  const { detectTechStack, discoverAdaptiveFacets } = await import('../lib/core/exploration.js');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-rsi-stack-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+
+  // 1. Initially empty directory
+  const emptyStacks = detectTechStack(tmpDir);
+  assert.equal(emptyStacks.length, 0);
+
+  // 2. Multi-stack repository: Rust + Node + Python + Docker
+  await fs.writeFile(path.join(tmpDir, 'Cargo.toml'), '[package]\nname = "test-crate"\nversion = "0.1.0"\n');
+  await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'test-node', type: 'module', scripts: { test: 'node --test', build: 'esbuild' } }));
+  await fs.writeFile(path.join(tmpDir, 'pnpm-lock.yaml'), 'lockfileVersion: 5.4\n');
+  await fs.writeFile(path.join(tmpDir, 'pyproject.toml'), '[tool.pytest]\n');
+  await fs.writeFile(path.join(tmpDir, 'Dockerfile'), 'FROM node:20-alpine\n');
+
+  const detected = detectTechStack(tmpDir);
+  assert.equal(detected.length, 4);
+
+  const ids = detected.map(d => d.id);
+  assert.ok(ids.includes('stack-nodejs'));
+  assert.ok(ids.includes('stack-rust'));
+  assert.ok(ids.includes('stack-python'));
+  assert.ok(ids.includes('stack-docker'));
+
+  const nodeStack = detected.find(d => d.id === 'stack-nodejs');
+  assert.ok(nodeStack.recommendedProbes.includes('pnpm test'));
+  assert.ok(nodeStack.recommendedProbes.includes('node --version'));
+  // Safe policy invariant: non-read-only build scripts must NOT be recommended
+  assert.ok(!nodeStack.recommendedProbes.includes('pnpm run build'));
+
+  const rustStack = detected.find(d => d.id === 'stack-rust');
+  assert.ok(rustStack.recommendedProbes.includes('cargo test'));
+  assert.ok(rustStack.recommendedProbes.includes('cargo check'));
+
+  // 3. Adaptive facets discovery & workflow plan injection
+  const { facets, recommendedProbes } = discoverAdaptiveFacets(tmpDir);
+  assert.ok(facets.length >= DEFAULT_FACETS.length + 4);
+  assert.ok(recommendedProbes.includes('pnpm test'));
+  assert.ok(recommendedProbes.includes('cargo test'));
+  assert.ok(recommendedProbes.includes('pytest'));
+  assert.ok(recommendedProbes.includes('cat Dockerfile'));
+
+  // Critical Invariant: 100% of recommended probes MUST pass probe policy allowlist
+  for (const probe of recommendedProbes) {
+    const verdict = DEFAULT_PROBE_POLICY.check(probe);
+    assert.ok(verdict.ok, `Probe "${probe}" must pass probe policy: ${verdict.reason}`);
+  }
+
+  const req = new ExplorationPlanner().buildWorkflow({ repoPath: tmpDir });
+  assert.ok(req.args.detectedTechStacks.length >= 4);
+  assert.ok(req.args.recommendedProbes.includes('pnpm test'));
+  assert.ok(req.args.recommendedProbes.includes('cargo test'));
+  assert.ok(req.args.facets.some(f => f.id === 'facet-stack-rust'));
+  assert.ok(req.args.facets.some(f => f.id === 'facet-stack-nodejs'));
 });

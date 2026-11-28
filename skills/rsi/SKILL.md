@@ -2,9 +2,9 @@
 name: rsi
 slug: rsi
 displayName: "RSIAgent: 递归自我改进与独立双盲验证"
-version: 0.4.0
-summary: "无需微调的 Agent 递归改进引擎：遵循认识论 E1-E6 信道准则，以独立双盲盲审杜绝假阳性欺骗（False-Done），将试错经验沉淀为可演化持久记忆。v0.4.0 新增回归探针合成、工作区污染守卫与双端守门。"
-description: "无需微调的 Agent 递归改进引擎：遵循认识论 E1-E6 信道准则，以独立双盲盲审杜绝假阳性欺骗（False-Done），将试错经验沉淀为可演化持久记忆。v0.4.0 新增回归探针自动合成、工作区快照守卫与双端自动化守门。"
+version: 0.5.0
+summary: "无需微调的 Agent 递归改进引擎：遵循认识论 E1-E6 信道准则，以独立双盲盲审杜绝假阳性欺骗（False-Done），将试错经验沉淀为可演化持久记忆。v0.5.0 新增自适应技术栈探索、团队公钥签名共享与三方因果规则分支智能合并。"
+description: "无需微调的 Agent 递归改进引擎：遵循认识论 E1-E6 信道准则，以独立双盲盲审杜绝假阳性欺骗（False-Done），将试错经验沉淀为可演化持久记忆。v0.5.0 新增项目技术栈自适应探索、团队 Ed25519 签名与 Git 记忆共享、以及三方因果规则分支智能合并。"
 license: Apache-2.0
 homepage: "https://github.com/wakeupnotfound/dsh-rsi"
 tags: [self-improvement, verification, double-blind, epistemic-core, memory-distillation, debugging, code-audit]
@@ -23,7 +23,7 @@ allowed-tools:
 metadata:
   framework: RSIAgent
   paper: "arXiv:2609.15364"
-  version: "0.4.0"
+  version: "0.5.0"
 ---
 
 # RSIAgent 自进化执行协议
@@ -41,7 +41,7 @@ Task Ingestion
       ↓
 [Phase 4] Causal Distillation (因果提炼：前置条件 + 成功解法 + 避坑 + 证据)
       ↓
-[Phase 5] Reconcile & Persist (调和冲突：更新跨会话记忆库)
+[Phase 5] Reconcile & Persist (调和冲突：更新跨会话记忆库与分支条件规程)
 ```
 
 ---
@@ -55,11 +55,26 @@ Task Ingestion
 - **模式 A（原生 Tool 模式）**：若环境中已注册 `rsi_verify`、`rsi_distill_memory`、`rsi_query_memory`、`rsi_explore`、`rsi_practice`（无论来自 DSH 插件还是 MCP Server），请直接调用对应原生工具。
 - **模式 B（Standalone 单 Skill CLI 模式）**：若环境中无上述原生工具，必须通过 Bash/终端运行本技能目录内置的自包含脚本（`<SKILL_DIR>` 按 §0.2 确定）：
   1. **任务上下文与记忆召回**：`node "<SKILL_DIR>/scripts/rsi-cli.js" context --task "<当前任务简述>" --top-k 5`
-  2. **仓库波次探索**：`node "<SKILL_DIR>/scripts/rsi-cli.js" explore --goal "<探索目标>"`
+  2. **自适应技术栈探索**：`node "<SKILL_DIR>/scripts/rsi-cli.js" explore --goal "<探索目标>"`（自动探测项目 Cargo.toml/go.mod/package.json/pyproject.toml/Dockerfile 并注入技术栈维度与探针）
   3. **独立双盲验证**：`node "<SKILL_DIR>/scripts/rsi-cli.js" verify --target "<目标文件或模块>" --probe "<验证测试命令>"`
-  4. **因果记忆提炼**：`node "<SKILL_DIR>/scripts/rsi-cli.js" distill --target "<与 verify 相同的目标>" --title "<规则标题>" --preconditions "<触发前提>" --rule "<已验证规则>" --evidence "<实证依据>"`（自动读取最近一次验证回执，校验签名与目标任务绑定，并自动合成 `.rsi/probes/<id>.json` 回归探针）
+  4. **因果记忆提炼**：`node "<SKILL_DIR>/scripts/rsi-cli.js" distill --target "<与 verify 相同的目标>" --title "<规则标题>" --preconditions "<触发前提>" --rule "<已验证规则>" --evidence "<实证依据>"`（自动读取最近一次验证回执，校验签名与目标任务绑定，同主题冲突自动触发三方分支合并，并合成回归探针）
   5. **失败刻意练习**：`node "<SKILL_DIR>/scripts/rsi-cli.js" practice --target "<目标>" --failure "<失败原因>" --probe "<验证命令>"`
   6. **批量回归探针重放**：`node "<SKILL_DIR>/scripts/rsi-cli.js" regression`（强制白名单二次校验与 60s 超时重放所有历史回归探针）
+  7. **团队密钥与信任管理（Ed25519 & TOFU Pinning）**：
+     - 生成本机密钥：`node "<SKILL_DIR>/scripts/rsi-cli.js" team-keygen [--id <身份名>] [--force] [--add-to-workspace]`（生成 Ed25519 密钥并自动在本地固定，私钥仅保存在用户家目录，永不落入仓库；默认不修改工作区，仅显式指定 `--add-to-workspace` 时写入 `.rsi/trusted_pubkeys.json`）
+     - 显式团队背书：`node "<SKILL_DIR>/scripts/rsi-cli.js" trust <id> --team`（显式为人审查过的记忆附带 Ed25519 签名；普通的自动提炼与保存决不自动附加团队签名）
+     - 信任与固定公钥：`node "<SKILL_DIR>/scripts/rsi-cli.js" trust-key <key-id|fingerprint|pem>`（本地显式确认并固定队友公钥指纹；未被本地 pin 的公钥决不自动信任，抵御 PR 恶意公钥注入）
+     - 查看团队公钥环：`node "<SKILL_DIR>/scripts/rsi-cli.js" list-keys`（查看仓库中的公钥列表、SHA256 指纹及 [PINNED] 状态）
+
+### 1.1 团队协同与 Git 配置
+- **版本控制配置**：项目根目录 `.gitignore` 应放行记忆目录、探针目录与公钥环，例如：
+  ```gitignore
+  .rsi/*
+  !.rsi/memory/
+  !.rsi/probes/
+  !.rsi/trusted_pubkeys.json
+  ```
+- **安全审计建议**：强烈建议在 Git 托管平台为 `.rsi/` 配置 `CODEOWNERS`，严格审计对 `.rsi/trusted_pubkeys.json` 的新增与修改，防止攻击者通过 PR 植入恶意公钥或篡改记忆。
 
 ## 2. 强制自进化闭环（Mandatory Epistemic Loop）
 1. **先查后改（Query Before Act）**：动手修改代码前，必须先执行 `query` 或 `context`，检查 `.rsi/memory/` 中是否已有相关模块的踩坑规则。

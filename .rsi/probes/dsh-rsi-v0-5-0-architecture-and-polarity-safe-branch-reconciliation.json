@@ -1,0 +1,8 @@
+{
+  "memoryId": "dsh-rsi-v0-5-0-architecture-and-polarity-safe-branch-reconciliation",
+  "title": "dsh-rsi v0.5.0 architecture and polarity-safe branch reconciliation",
+  "target": "lib/core/reconciliation.js",
+  "probeCommand": "npm test",
+  "expectedExitCode": 0,
+  "createdAt": "2026-11-28T15:14:25.963Z"
+}

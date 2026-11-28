@@ -1,4 +1,4 @@
-# dsh-rsi Architecture and Verification Report (v0.4.0)
+# dsh-rsi Architecture and Verification Report (v0.5.0)
 
 ## 1. One-Core Dual-Dispatch Architecture
 
@@ -76,3 +76,40 @@ To prevent verification probes from silently mutating the repository (violating 
 For environments requiring OS-level filesystem isolation beyond command allowlisting, `VerifierRuntime` supports `sandbox: 'docker'` (`rsi verify --sandbox=docker` or `rsi regression --sandbox=docker`):
 - Mounts the workspace read-only (`--read-only -v <workdir>:/workspace:ro --tmpfs /tmp --workdir /workspace`).
 - **Invariant**: Even when `sandbox: 'docker'` is enabled, `validateProbeCommand` allowlist checks are still enforced prior to spawning `docker run`.
+
+---
+
+## 5. v0.5.0 Adaptive Exploration, Team Attestation & Causal Branch Reconciliation
+
+### 5.1 Adaptive Facet Discovery (`lib/core/exploration.js`)
+
+In previous versions, broad exploration (`rsi explore`) operated on a fixed set of five generic facets. In v0.5.0:
+- **Zero-Dependency Multi-Stack Manifest Detection (`detectTechStack`)**: Automatically checks workspace filesystem manifests (`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `requirements.txt`, `Dockerfile`, `pom.xml`, `Makefile`) using pure Node.js synchronous filesystem calls.
+- **Probe Policy Compliance Guarantee**: All suggested verification probe commands for detected stacks are filtered through `DEFAULT_PROBE_POLICY.check()`. Commands that mutate state (`npm run build`) or fail allowlists (`docker build`) are strictly excluded, ensuring agents never receive blocked probe recommendations.
+- **Prompt Injection Sanitization**: Script names and dependencies parsed from untrusted workspace manifests (such as `package.json` scripts) are sanitized to alphanumeric identifier characters (`[a-zA-Z0-9_:.-]`) before interpolation into exploration prompts.
+
+### 5.2 Ed25519 Team Attestation & TOFU Key Pinning Model (`lib/core/integrity.js`)
+
+To enable verified lessons to be shared across team members via Git while maintaining zero prompt-injection risk:
+
+1. **Trust Anchor Isolation**:
+   - Storing public keys solely in workspace `.rsi/trusted_pubkeys.json` creates a vulnerability where an attacker's PR could bundle both an attacker's public key and a signed malicious memory.
+   - **Resolution (TOFU Local Pinning)**: A public key in `.rsi/trusted_pubkeys.json` is ONLY treated as trusted if its SHA-256 fingerprint is explicitly pinned in the local user's global directory (`~/.dsh/storages/rsi/pinned_pubkeys.json`). Pulling a new key from Git leaves it in `UNPINNED - PENDING APPROVAL` status until the local user explicitly runs `rsi trust-key <key-id|fingerprint>`.
+   - Workspace `.rsi/` should be protected via `CODEOWNERS` in team repositories.
+2. **Explicit Attestation Intent vs Agent Distillation**:
+   - Agent-distilled memories saved via standard `save()` do NOT automatically receive Ed25519 signatures.
+   - Ed25519 team signatures are attached ONLY upon explicit human/lead review via `rsi trust <id> --team` (or programmatic `teamSign: true`).
+   - Generating a team key with `rsi team-keygen` stores the private key exclusively in the user's global home directory and does not alter the workspace unless `--add-to-workspace` is explicitly requested.
+3. **Payload v3 & Anti-Downgrade Protection**:
+   - Payload v3 signs structural metadata: `id`, `title`, `category`, `tags`, `verified`, `confidence`, `status`, `last_validated_at`, `created_at`, `supersedes`, `superseded_by`, `preconditions`, `team_signer`, and `content`.
+   - Entries carrying v3 metadata cannot fall back to legacy v2/v1 payloads, preventing metadata tampering and cryptographic downgrade attacks.
+   - Verified `team_signer` displayed in `list` is derived strictly from public key ring verification, never from unverified markdown frontmatter.
+4. **Stale Signature Stripping**:
+   - Whenever a memory entry is mutated (such as when marked `SUPERSEDED` by conflict resolution), the existing team signature is verified against the mutated content. If invalid, the stale signature and signer are stripped to prevent invalid signatures in Git.
+
+### 5.3 3-Way Causal Branch Merging (`lib/core/reconciliation.js`)
+
+When new empirical evidence qualifies rather than refutes an earlier rule:
+- **Discriminator Key Verification (`canMergeBranches`)**: Branches must share at least one discriminator key (e.g., both partition on `os` or both on `node`). Mutually disjoint keys (such as `os: darwin` vs `node: 18`) are rejected from branch merging and handled as distinct entries or supersession.
+- **Polarity Conflict Protection (`hasPolarityConflict`)**: Evaluates negation and prohibitive tokens across rule texts (`not`, `no`, `never`, `avoid`, `切勿`, `禁止`, etc.). When rules exhibit opposing polarities (e.g. "Do use X" vs "Do not use X"), branch merging is strictly blocked, falling back to supersession/conflict resolution.
+- **Structured Preconditions (`preconditions: [...]`)**: Compatible branches are unified into a JSON list and rendered into a human-readable markdown branch table with provenance `rule_ref` pointers.

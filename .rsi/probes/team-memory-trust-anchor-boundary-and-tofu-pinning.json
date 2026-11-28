@@ -1,0 +1,8 @@
+{
+  "memoryId": "team-memory-trust-anchor-boundary-and-tofu-pinning",
+  "title": "Team Memory Trust Anchor Boundary and TOFU Pinning",
+  "target": "lib/core/integrity.js",
+  "probeCommand": "npm test",
+  "expectedExitCode": 0,
+  "createdAt": "2026-11-28T15:14:38.454Z"
+}
